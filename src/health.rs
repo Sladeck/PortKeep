@@ -8,8 +8,17 @@ use tokio::time::timeout;
 
 const PROBE: Duration = Duration::from_millis(400);
 
+/// Connect to `addr`, ignoring a TCP self-connection: when the probed port is in the
+/// ephemeral range, the kernel can pick it as the probe's own source port, and the
+/// socket then "connects" to itself although nothing is listening.
+async fn connect_to(addr: SocketAddr) -> Option<TcpStream> {
+    let stream = timeout(PROBE, TcpStream::connect(addr)).await.ok()?.ok()?;
+    let self_connect = stream.local_addr().ok() == stream.peer_addr().ok();
+    (!self_connect).then_some(stream)
+}
+
 async fn connect(addr: SocketAddr) -> bool {
-    matches!(timeout(PROBE, TcpStream::connect(addr)).await, Ok(Ok(_)))
+    connect_to(addr).await.is_some()
 }
 
 /// True if something accepts TCP connections on `port` over IPv4 or IPv6 loopback.
@@ -26,7 +35,7 @@ pub async fn port_open(port: u16) -> bool {
 /// listens. A connection that stays open (or sends a banner) means a real server.
 pub async fn port_serving(port: u16) -> bool {
     for addr in [SocketAddr::from(([127, 0, 0, 1], port)), SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))] {
-        let Ok(Ok(mut stream)) = timeout(PROBE, TcpStream::connect(addr)).await else { continue };
+        let Some(mut stream) = connect_to(addr).await else { continue };
         let mut b = [0u8; 1];
         match timeout(Duration::from_millis(200), stream.read(&mut b)).await {
             Err(_) => return true,     // held open: a server waiting for us to speak
