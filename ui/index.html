@@ -65,6 +65,11 @@
   #toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; max-width: 460px; z-index: 10; }
   .toast { white-space: pre-line; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--ok); border-radius: 8px; padding: 10px 12px; box-shadow: 0 6px 20px rgba(0,0,0,0.12); font-size: 13px; }
   .toast.bad { border-left-color: var(--bad); }
+  .toast.warn { border-left-color: var(--warn); }
+  .head { display: flex; align-items: baseline; gap: 12px; }
+  .head .sub { margin-left: auto; }
+  .head .sub.over { color: var(--warn); }
+  .banner.warn { border-left-color: var(--warn); }
   .toast pre { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--muted); max-height: 180px; overflow: auto; }
   .toast .x { float: right; border: none; background: none; min-height: 0; padding: 0 0 0 8px; color: var(--muted); }
   .banner { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 12px; margin-top: 4px; }
@@ -89,7 +94,8 @@
     <h2>Groups</h2>
     <div class="groups" id="groups"></div>
   </div>
-  <h2>Services</h2>
+  <div class="head"><h2>Services</h2><span class="sub" id="mem"></span></div>
+  <div class="banner warn" id="over" role="status" hidden><span class="text" id="over-text"></span></div>
   <div id="services"></div>
   <section id="logs" aria-label="Logs">
     <div class="bar">
@@ -109,7 +115,7 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const busy = new Set();
-let snap = null, logName = null, follow = true;
+let snap = null, logName = null, follow = true, lastEvent = null;
 
 async function api(method, path) {
   const res = await fetch(path, { method, headers: method === "GET" ? {} : { "X-PortKeep": "1" } });
@@ -126,13 +132,22 @@ function uptime(s) {
   return `${Math.floor(s / 86400)}d`;
 }
 
+function size(b) {
+  const mb = b / 1048576;
+  if (mb < 1) return `${Math.floor(b / 1024)} KB`;
+  if (mb < 10) return `${mb.toFixed(1)} MB`;
+  if (mb < 1024) return `${Math.round(mb)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
+}
+
+// ok: true (success), false (failure, stays until dismissed) or "warn" (memory budget).
 function toast(ok, text, detail) {
   const t = document.createElement("div");
-  t.className = "toast" + (ok ? "" : " bad");
+  t.className = "toast" + (ok === "warn" ? " warn" : ok ? "" : " bad");
   t.innerHTML = `<button class="x" aria-label="Dismiss">×</button>${esc(text)}` + (detail ? `<pre>${esc(detail)}</pre>` : "");
   t.querySelector(".x").onclick = () => t.remove();
   $("toasts").appendChild(t);
-  if (ok) setTimeout(() => t.remove(), 4000);
+  if (ok) setTimeout(() => t.remove(), ok === "warn" ? 15000 : 4000);
 }
 
 async function act(action, name) {
@@ -142,7 +157,8 @@ async function act(action, name) {
     if (r.error) toast(false, r.error);
     else {
       const failed = r.results.find((x) => !x.ok);
-      const text = r.results.map((x) => x.line).join("\n");
+      // Memory budget lines arrive as their own toast, from the budget events.
+      const text = r.results.filter((x) => !x.budget).map((x) => x.line).join("\n");
       toast(!failed, text, failed && failed.log_tail ? failed.log_tail.join("\n") : "");
     }
   } catch (e) { toast(false, `${action} ${name}: ${e.message}`); }
@@ -193,10 +209,39 @@ function drawRestore() {
   $("restore-yes").hidden = $("restore-no").hidden = restoring;
 }
 
+// Budget stops can happen without a click (sampling): toast every line not seen yet.
+function budgetToasts() {
+  const ev = (snap.memory && snap.memory.events) || [];
+  const max = ev.length ? ev[ev.length - 1].seq : -1;
+  // First load, or the core restarted and its numbering began again: nothing is new.
+  if (lastEvent === null || max < lastEvent) { lastEvent = max; return; }
+  const fresh = ev.filter((e) => e.seq > lastEvent);
+  if (fresh.length) toast("warn", "Memory budget\n" + fresh.map((e) => e.line).join("\n"));
+  lastEvent = max;
+}
+
+function drawMemory() {
+  const m = snap.memory || { used_bytes: 0 };
+  const mem = $("mem");
+  mem.textContent = m.budget_mb != null
+    ? `Memory ${size(m.used_bytes)} of ${size(m.budget_mb * 1048576)} budget`
+    : (m.used_bytes ? `Memory ${size(m.used_bytes)}` : "");
+  mem.classList.toggle("over", m.budget_mb != null && m.used_bytes > m.budget_mb * 1048576);
+  $("over").hidden = !m.over;
+  $("over-text").textContent = m.over ? `Memory budget: ${m.over}` : "";
+}
+
+function memCell(s) {
+  if (s.memory_bytes == null) return `<span class="sub">-</span>`;
+  const used = s.last_used_secs == null ? "Not used since PortKeep started" : `Last used ${uptime(s.last_used_secs)} ago`;
+  return `<span class="mono" title="${used}">${size(s.memory_bytes)}</span>`;
+}
+
 function draw() {
   if (!snap) return;
   $("cfgpath").textContent = snap.config_path;
   drawRestore();
+  drawMemory();
   const byName = Object.fromEntries(snap.services.map((s) => [s.name, s]));
 
   const groups = Object.entries(snap.groups);
@@ -229,6 +274,7 @@ port = 3000</pre></div>`;
       <td><span class="svc">${esc(s.name)}</span>${s.keep_alive ? `<span class="tag">keep alive</span>` : ""}${needs}${msg}</td>
       <td class="sub">${esc(s.kind)}</td>
       <td>${portCell(s)}</td>
+      <td>${memCell(s)}</td>
       <td class="sub">${uptime(s.uptime_secs)}</td>
       <td class="actions">
         ${running ? `<button data-act="restart" data-name="${esc(s.name)}" ${b || s.state === "starting" ? "disabled" : ""}>Restart</button>
@@ -240,7 +286,7 @@ port = 3000</pre></div>`;
         <button data-logs="${esc(s.name)}">Logs</button>
       </td></tr>`;
   }).join("");
-  $("services").innerHTML = `<table><thead><tr><th>Status</th><th>Service</th><th>Type</th><th>Port</th><th>Uptime</th><th class="sr">Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
+  $("services").innerHTML = `<table><thead><tr><th>Status</th><th>Service</th><th>Type</th><th>Port</th><th>Memory</th><th>Uptime</th><th class="sr">Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 document.addEventListener("click", (e) => {
@@ -251,7 +297,7 @@ document.addEventListener("click", (e) => {
 });
 
 async function refresh() {
-  try { snap = await api("GET", "/api/status"); render(); }
+  try { snap = await api("GET", "/api/status"); render(); budgetToasts(); }
   catch { $("cfgpath").textContent = "PortKeep core is not reachable"; }
 }
 
@@ -293,7 +339,8 @@ $("restore-yes").onclick = async () => {
     if (r.error) toast(false, r.error);
     else if (r.results.length) {
       const failed = r.results.filter((x) => !x.ok);
-      toast(!failed.length, r.results.map((x) => x.line).join("\n"), failed.flatMap((x) => x.log_tail || []).join("\n"));
+      const text = r.results.filter((x) => !x.budget).map((x) => x.line).join("\n");
+      if (text) toast(!failed.length, text, failed.flatMap((x) => x.log_tail || []).join("\n"));
     }
   } catch (e) { toast(false, `restore: ${e.message}`); }
   busy.delete("#restore");

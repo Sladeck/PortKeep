@@ -20,6 +20,7 @@ mod core;
 mod docker;
 mod health;
 mod logs;
+mod memory;
 mod mcp;
 mod proc;
 mod session;

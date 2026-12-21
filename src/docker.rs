@@ -206,9 +206,53 @@ pub async fn compose_ps(file: &Path) -> Result<HashMap<String, CState>, String> 
     Ok(map)
 }
 
+/// Memory use of every running container: `(full id, name, bytes)`. Takes about two
+/// seconds (the CLI waits for a second sample). All containers at once, because a
+/// single missing name makes `docker stats NAME…` fail for every name.
+pub async fn stats() -> Result<Vec<(String, String, u64)>, String> {
+    let a = s(&["stats", "--no-stream", "--no-trunc", "--format", "{{.ID}}|{{.Name}}|{{.MemUsage}}"]);
+    Ok(parse_stats(&exec(&a, None, QUICK).await?.stdout))
+}
+
+/// `ID|NAME|USED / LIMIT` (Linux and macOS); Windows prints only the used size.
+fn parse_stats(text: &str) -> Vec<(String, String, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut p = l.trim().splitn(3, '|');
+            let (id, name, usage) = (p.next()?, p.next()?, p.next()?);
+            let used = crate::memory::parse_size(usage.split(" / ").next()?)?;
+            Some((id.to_string(), name.to_string(), used))
+        })
+        .collect()
+}
+
+/// Ids of the running containers of each service in a compose file (several when scaled).
+pub async fn compose_ids(file: &Path) -> Result<HashMap<String, Vec<String>>, String> {
+    let (mut a, dir) = compose_base(file);
+    a.extend(s(&["ps", "--format", "{{.Service}}|{{.ID}}"]));
+    let out = exec(&a, Some(&dir), QUICK).await?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in out.stdout.lines() {
+        if let Some((svc, id)) = line.trim().split_once('|') {
+            map.entry(svc.to_string()).or_default().push(id.to_string());
+        }
+    }
+    Ok(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_stats_lines() {
+        let rows = parse_stats("abc123|shop-db|28.44MiB / 7.75GiB\ndef456|idle|0B / 0B\ngarbage\nx|y|--\n");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "abc123");
+        assert_eq!(rows[0].1, "shop-db");
+        assert_eq!(rows[0].2, (28.44 * 1024.0 * 1024.0_f64).round() as u64);
+        assert_eq!(rows[1].2, 0);
+    }
 
     #[test]
     fn daemon_down_is_one_clear_line() {

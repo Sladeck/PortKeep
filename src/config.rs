@@ -110,6 +110,9 @@ impl Service {
     }
 }
 
+/// 1 PiB: far above any machine, and small enough that bytes never overflow.
+const MAX_BUDGET_MB: u64 = 1 << 30;
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub memory_budget_mb: Option<u64>,
@@ -235,6 +238,11 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(mb) = self.settings.memory_budget_mb
+            && !(1..=MAX_BUDGET_MB).contains(&mb)
+        {
+            bail!("[settings] memory_budget_mb must be between 1 and {MAX_BUDGET_MB}");
+        }
         for (name, svc) in &self.services {
             check_name(name).with_context(|| format!("service '{name}'"))?;
             let ctx = || format!("service '{name}' ({})", svc.source.display());

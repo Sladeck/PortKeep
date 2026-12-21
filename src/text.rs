@@ -2,6 +2,7 @@
 //! every line an agent reads costs tokens.
 
 use crate::core::{OpResult, ServiceStatus, Snapshot, State};
+use crate::memory;
 
 fn state_word(s: State) -> &'static str {
     match s {
@@ -13,7 +14,7 @@ fn state_word(s: State) -> &'static str {
     }
 }
 
-/// `shop-api running :8000`, `shop-web failed :3000: exited with code 1`.
+/// `shop-api running :8000 42 MB`, `shop-web failed :3000: exited with code 1`.
 pub fn service_line(s: &ServiceStatus) -> String {
     let mut line = format!("{} {}", s.name, state_word(s.state));
     if let Some(p) = s.port {
@@ -21,6 +22,9 @@ pub fn service_line(s: &ServiceStatus) -> String {
         if s.state == State::Running && !s.port_open {
             line.push_str(" (not answering)");
         }
+    }
+    if let Some(m) = s.memory_bytes.filter(|m| *m > 0) {
+        line.push_str(&format!(" {}", memory::fmt(m)));
     }
     if let Some(e) = &s.error {
         line.push_str(&format!(": {e}"));
@@ -48,6 +52,14 @@ pub fn status(snap: &Snapshot, name: Option<&str>) -> Result<String, String> {
         return Ok("no services configured".into());
     }
     let mut lines: Vec<String> = list.iter().map(|s| service_line(s)).collect();
+    if name.is_none()
+        && let Some(mb) = snap.memory.budget_mb
+    {
+        lines.push(match &snap.memory.over {
+            Some(why) => format!("memory: {why}"),
+            None => format!("memory: {} of {} budget", memory::fmt(snap.memory.used_bytes), memory::fmt(mb.saturating_mul(memory::MIB))),
+        });
+    }
     // Only users get a restore offer; agents' snapshots carry none.
     if name.is_none() {
         if snap.restore.restoring {
@@ -107,6 +119,8 @@ mod tests {
             groups: vec![],
             keep_alive: false,
             source: String::new(),
+            memory_bytes: None,
+            last_used_secs: None,
         }
     }
 
@@ -122,6 +136,7 @@ mod tests {
             ],
             groups,
             restore: Default::default(),
+            memory: Default::default(),
         }
     }
 
@@ -146,6 +161,21 @@ mod tests {
     }
 
     #[test]
+    fn memory_on_service_lines_and_budget_after_all() {
+        let mut s = snap();
+        s.services[1].memory_bytes = Some(42 * memory::MIB);
+        assert_eq!(status(&s, Some("shop-api")).unwrap(), "shop-api running :8000 42 MB");
+        // No budget: no memory line.
+        assert_eq!(status(&s, None).unwrap().lines().count(), 3);
+        s.memory.budget_mb = Some(512);
+        s.memory.used_bytes = 42 * memory::MIB;
+        assert_eq!(status(&s, None).unwrap().lines().last().unwrap(), "memory: 42 MB of 512 MB budget");
+        s.memory.over = Some("over the 512 MB budget: 700 MB in use, 600 MB of it can't be stopped; nothing was stopped".into());
+        assert!(status(&s, None).unwrap().lines().last().unwrap().starts_with("memory: over the 512 MB budget"));
+        assert_eq!(status(&s, Some("shop")).unwrap().lines().count(), 2, "no memory line for one service or group");
+    }
+
+    #[test]
     fn running_but_silent_port_is_flagged() {
         let s = svc("api", State::Running, Some(8000), false, None);
         assert_eq!(service_line(&s), "api running :8000 (not answering)");
@@ -158,6 +188,7 @@ mod tests {
             ok: false,
             line: "failed api: exited with code 1 during startup".into(),
             log_tail: vec!["── start: npm run dev (pid 1) ──".into(), "Error: no DB".into(), "── exited with code 1 ──".into()],
+            budget: false,
         };
         assert_eq!(ops(&[r.clone()], 300), "failed api: exited with code 1 during startup\n  Error: no DB");
         assert_eq!(ops(&[r], 5), "failed api: exited with code 1 during startup\n  Error …");

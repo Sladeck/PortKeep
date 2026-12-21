@@ -2,12 +2,13 @@
 
 use crate::config::{Config, DEFAULT_STOP_TIMEOUT, Kind, Restore, Service};
 use crate::logs::{self, LogBuf};
+use crate::memory::{self, Entry, MIB, Plan};
 use crate::session::{self, Session};
 use crate::{docker, health, proc};
 use anyhow::{Result, anyhow, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +17,10 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
+/// Memory is sampled less often than state: `docker stats` alone takes two seconds.
+const MEM_EVERY: Duration = Duration::from_secs(10);
+/// Budget lines kept for the web UI to show as toasts.
+const MAX_EVENTS: usize = 50;
 const MAX_PENDING_LINE: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,6 +53,12 @@ struct Runtime {
     op_epoch: u64,
     exited: Option<watch::Receiver<bool>>,
     logs: LogBuf,
+    /// Bytes at the last memory sample; `None` when not active or not measured.
+    mem: Option<u64>,
+    /// Last non-zero sample, kept after a stop: the estimate for the next start.
+    last_mem: Option<u64>,
+    /// Last start, restart, log view, or connection seen on its port.
+    last_used: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +68,10 @@ pub struct OpResult {
     pub line: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log_tail: Vec<String>,
+    /// A memory budget line (a stop to make room, or why none was possible).
+    /// It is also in the budget events, which is where the web UI shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub budget: bool,
 }
 
 /// Who is asking. Agents (MCP) never see or control services with `ai = false`.
@@ -87,10 +102,13 @@ fn expand_for(cfg: &Config, name: &str, caller: Caller) -> Result<Vec<String>> {
 impl OpResult {
     fn ok(svc: &Service, suffix: &str) -> Self {
         let port = svc.port.map(|p| format!(" :{p}")).unwrap_or_default();
-        OpResult { name: svc.name.clone(), ok: true, line: format!("ok {}{port}{suffix}", svc.name), log_tail: vec![] }
+        OpResult { name: svc.name.clone(), ok: true, line: format!("ok {}{port}{suffix}", svc.name), log_tail: vec![], budget: false }
     }
     fn failed(name: &str, reason: &str, log_tail: Vec<String>) -> Self {
-        OpResult { name: name.into(), ok: false, line: format!("failed {name}: {reason}"), log_tail }
+        OpResult { name: name.into(), ok: false, line: format!("failed {name}: {reason}"), log_tail, budget: false }
+    }
+    fn budget(name: &str, line: String) -> Self {
+        OpResult { name: name.into(), ok: true, line, log_tail: vec![], budget: true }
     }
 }
 
@@ -109,6 +127,12 @@ pub struct ServiceStatus {
     pub groups: Vec<String>,
     pub keep_alive: bool,
     pub source: String,
+    /// Measured at the last memory sample, while running, starting or stopping.
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+    /// Seconds since the last start, restart, log view or connection on its port.
+    #[serde(default)]
+    pub last_used_secs: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,6 +143,38 @@ pub struct Snapshot {
     /// Empty for agents: restoring is the user's call.
     #[serde(default)]
     pub restore: RestoreStatus,
+    #[serde(default)]
+    pub memory: MemoryStatus,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct MemoryStatus {
+    pub budget_mb: Option<u64>,
+    /// All active services, hidden ones included.
+    pub used_bytes: u64,
+    /// Set while the budget cannot be met even after stopping everything allowed.
+    #[serde(default)]
+    pub over: Option<String>,
+    /// Recent budget lines, oldest first. Empty for agents.
+    #[serde(default)]
+    pub events: Vec<BudgetEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetEvent {
+    pub seq: u64,
+    pub line: String,
+}
+
+#[derive(Default)]
+struct Budget {
+    events: VecDeque<BudgetEvent>,
+    next_seq: u64,
+    /// Why the budget cannot be met, while that is so.
+    over: Option<String>,
+    /// Services whose budget stop failed. Not planned again while they keep running,
+    /// so a stop that keeps failing is not retried (and reported) every sample.
+    failed: BTreeSet<String>,
 }
 
 /// The previous session, as offered for restore.
@@ -147,6 +203,37 @@ pub struct Core {
     starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     shutting_down: AtomicBool,
     session: Session,
+    /// Held while planning and carrying out budget stops, so two plans never overlap.
+    budget_lock: tokio::sync::Mutex<()>,
+    budget: Mutex<Budget>,
+    /// Services in a start or restore under way, with how many starts hold them.
+    in_flight: Mutex<HashMap<String, usize>>,
+    /// Set once the connection table has been read: before that, every service looks unused.
+    traffic_seen: AtomicBool,
+}
+
+/// Marks services as part of a start in progress until dropped.
+struct Flight<'a> {
+    core: &'a Core,
+    names: Vec<String>,
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut m = self.core.in_flight.lock().unwrap();
+        for n in &self.names {
+            if let Some(c) = m.get_mut(n) {
+                *c -= 1;
+                if *c == 0 {
+                    m.remove(n);
+                }
+            }
+        }
+    }
+}
+
+fn is_active(s: State) -> bool {
+    matches!(s, State::Running | State::Starting | State::Stopping)
 }
 
 fn unix_now() -> u64 {
@@ -187,6 +274,10 @@ impl Core {
             starts: Mutex::default(),
             shutting_down: AtomicBool::new(false),
             session,
+            budget_lock: tokio::sync::Mutex::new(()),
+            budget: Mutex::default(),
+            in_flight: Mutex::default(),
+            traffic_seen: AtomicBool::new(false),
         })
     }
 
@@ -236,8 +327,10 @@ impl Core {
     }
 
     async fn start_targets(self: &Arc<Self>, cfg: &Config, name: &str, targets: &[String], caller: Caller) -> Vec<OpResult> {
-        let mut out = Vec::new();
-        for s in cfg.start_order(targets) {
+        let chain = cfg.start_order(targets);
+        let _flight = self.fly(&chain);
+        let mut out = self.make_room(cfg, &chain, name, caller).await;
+        for s in chain {
             let was_running = self.state_of(&s) == State::Running;
             let r = self.start_one(&s).await;
             let ok = r.ok;
@@ -375,6 +468,9 @@ impl Core {
         let mut done = BTreeSet::new();
         let mut failed = BTreeSet::new();
         let mut out = Vec::new();
+        // The whole restore counts as one start for the budget: making room for a later
+        // target never stops what an earlier one just brought back.
+        let _flight = self.fly(&cfg.start_order(&targets));
         // Target by target, so one the user stops while an earlier one is starting is skipped.
         for t in cfg.start_order(&targets).into_iter().filter(|n| targets.contains(n)) {
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -385,6 +481,7 @@ impl Core {
             }
             let chain = cfg.start_order(std::slice::from_ref(&t));
             self.want(&chain);
+            out.extend(self.make_room(&cfg, &chain, &t, Caller::User).await);
             for s in chain {
                 if !done.insert(s.clone()) {
                     continue;
@@ -431,6 +528,7 @@ impl Core {
             bail!("unknown service '{name}'");
         };
         let re = grep.filter(|g| !g.is_empty()).map(logs::grep_regex);
+        self.touch(name);
         Ok(self.tail(svc, lines, re.as_ref()).await)
     }
 
@@ -471,9 +569,13 @@ impl Core {
                     needs: s.needs.iter().filter(|n| visible(&cfg, n, caller)).cloned().collect(),
                     keep_alive: s.keep_alive,
                     source: s.source.display().to_string(),
+                    memory_bytes: r.filter(|_| is_active(state)).and_then(|r| r.mem),
+                    last_used_secs: r.and_then(|r| r.last_used).map(|t| t.elapsed().as_secs()),
                 }
             })
             .collect();
+        let used_bytes =
+            rt.iter().filter(|(n, r)| cfg.services.contains_key(*n) && is_active(r.state)).filter_map(|(_, r)| r.mem).sum();
         let groups = cfg
             .groups
             .iter()
@@ -494,7 +596,14 @@ impl Core {
         } else {
             RestoreStatus::default()
         };
-        Snapshot { config_path: cfg.path.display().to_string(), services, groups, restore }
+        let budget = self.budget.lock().unwrap();
+        let memory = MemoryStatus {
+            budget_mb: cfg.settings.memory_budget_mb,
+            used_bytes,
+            over: budget.over.clone(),
+            events: if caller == Caller::User { budget.events.iter().cloned().collect() } else { vec![] },
+        };
+        Snapshot { config_path: cfg.path.display().to_string(), services, groups, restore, memory }
     }
 
     /// Re-read the config file. Running processes whose service was removed, or whose
@@ -596,6 +705,7 @@ impl Core {
             self.apply_container_state(svc, st, epoch, false);
         }
         if self.state_of(name) == State::Running {
+            self.touch(name);
             return OpResult::ok(svc, " (already running)");
         }
 
@@ -618,6 +728,7 @@ impl Core {
                         r.op_epoch += 1;
                     });
                 }
+                self.touch(name);
                 OpResult::ok(svc, "")
             }
             Err(e) => {
@@ -937,7 +1048,7 @@ impl Core {
                 if !still.is_empty() {
                     line.push_str(&format!(" (still running and needs it: {})", still.join(", ")));
                 }
-                OpResult { name: name.into(), ok: true, line, log_tail: vec![] }
+                OpResult { name: name.into(), ok: true, line, log_tail: vec![], budget: false }
             }
             Err(e) => OpResult::failed(name, &e.to_string(), vec![]),
         }
@@ -1025,6 +1136,271 @@ impl Core {
         Ok(running)
     }
 
+    // ---- memory budget -----------------------------------------------------
+
+    /// The service was used just now: started, restarted, its logs read, or a
+    /// connection seen on its port.
+    fn touch(&self, name: &str) {
+        self.with_rt(name, |r| r.last_used = Some(Instant::now()));
+    }
+
+    fn fly(&self, names: &[String]) -> Flight<'_> {
+        let mut m = self.in_flight.lock().unwrap();
+        for n in names {
+            *m.entry(n.clone()).or_default() += 1;
+        }
+        Flight { core: self, names: names.to_vec() }
+    }
+
+    fn in_flight_names(&self) -> BTreeSet<String> {
+        self.in_flight.lock().unwrap().keys().cloned().collect()
+    }
+
+    fn entries(cfg: &Config, rt: &HashMap<String, Runtime>) -> Vec<Entry> {
+        cfg.services
+            .keys()
+            .map(|n| {
+                let r = rt.get(n);
+                let state = r.map(|r| r.state).unwrap_or_default();
+                let active = is_active(state);
+                Entry {
+                    name: n.clone(),
+                    active,
+                    running: state == State::Running,
+                    // Not measured yet (just started): the last sample before is the best guess.
+                    mem: if active { r.and_then(|r| r.mem.filter(|m| *m > 0).or(r.last_mem)).unwrap_or(0) } else { 0 },
+                    last_used: r.and_then(|r| r.last_used),
+                }
+            })
+            .collect()
+    }
+
+    /// Log a budget line and keep it for the web UI.
+    fn budget_event(&self, line: &str) {
+        out!("memory budget: {line}");
+        let mut b = self.budget.lock().unwrap();
+        let seq = b.next_seq;
+        b.next_seq += 1;
+        b.events.push_back(BudgetEvent { seq, line: line.to_string() });
+        if b.events.len() > MAX_EVENTS {
+            b.events.pop_front();
+        }
+    }
+
+    /// Record that the budget cannot be met. Logged when that becomes true, and always
+    /// when `force` (a start asked); never once per sample.
+    fn budget_over(&self, line: String, force: bool) {
+        let was = self.budget.lock().unwrap().over.replace(line.clone()).is_some();
+        if force || !was {
+            self.budget_event(&line);
+        }
+    }
+
+    /// Failed budget stops of services still running; the others are forgotten.
+    fn failed_stops(&self) -> BTreeSet<String> {
+        // Never hold the budget lock while taking the runtime lock: snapshot nests them the other way.
+        let failed = self.budget.lock().unwrap().failed.clone();
+        let still: BTreeSet<String> = failed.into_iter().filter(|n| self.state_of(n) == State::Running).collect();
+        self.budget.lock().unwrap().failed.retain(|n| still.contains(n));
+        still
+    }
+
+    fn budget_fits(&self) {
+        self.budget.lock().unwrap().over = None;
+    }
+
+    /// Before a start: stop least recently used services until `chain` (the services
+    /// being started and what they need) fits, using what each used when it last ran.
+    async fn make_room(self: &Arc<Self>, cfg: &Config, chain: &[String], target: &str, caller: Caller) -> Vec<OpResult> {
+        let Some(budget) = cfg.settings.memory_budget_mb.map(|mb| mb.saturating_mul(MIB)) else { return vec![] };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return vec![];
+        }
+        let _g = self.budget_lock.lock().await;
+        let (entries, extra) = {
+            let rt = self.rt.lock().unwrap();
+            let entries = Self::entries(cfg, &rt);
+            let idle = |n: &String| entries.iter().any(|e| e.name == *n && !e.active);
+            let extra: u64 = chain.iter().filter(|n| idle(n)).filter_map(|n| rt.get(n).and_then(|r| r.last_mem)).sum();
+            (entries, extra)
+        };
+        let mut protect = self.in_flight_names();
+        protect.extend(chain.iter().cloned());
+        protect.extend(self.failed_stops());
+        match memory::plan(cfg, &entries, budget, extra, &protect) {
+            Plan::Fits => vec![],
+            Plan::Stop(names) => self.budget_stop(cfg, &names, Some(target), caller).await,
+            Plan::Impossible { total, floor } => {
+                let line = format!(
+                    "{} budget can't be met: about {} expected, {} of it can't be stopped; nothing was stopped",
+                    memory::fmt(budget),
+                    memory::fmt(total),
+                    memory::fmt(floor)
+                );
+                self.budget_over(line.clone(), true);
+                vec![OpResult::budget(target, line)]
+            }
+        }
+    }
+
+    /// After a sample: if the budget is exceeded, stop least recently used services
+    /// until it fits. The most recently used service, starts in progress and what
+    /// they need are kept.
+    async fn enforce_budget(self: &Arc<Self>) {
+        let cfg = self.config();
+        let Some(budget) = cfg.settings.memory_budget_mb.map(|mb| mb.saturating_mul(MIB)) else {
+            self.budget_fits();
+            return;
+        };
+        if self.shutting_down.load(Ordering::SeqCst) || !self.traffic_seen.load(Ordering::SeqCst) {
+            return;
+        }
+        let _g = self.budget_lock.lock().await;
+        let entries = Self::entries(&cfg, &self.rt.lock().unwrap());
+        let mut protect = self.in_flight_names();
+        protect.extend(self.failed_stops());
+        if let Some(latest) = entries.iter().filter(|e| e.active).filter_map(|e| e.last_used).max() {
+            protect.extend(entries.iter().filter(|e| e.active && e.last_used == Some(latest)).map(|e| e.name.clone()));
+        }
+        match memory::plan(&cfg, &entries, budget, 0, &protect) {
+            Plan::Fits => self.budget_fits(),
+            Plan::Stop(names) => {
+                self.budget_fits();
+                self.budget_stop(&cfg, &names, None, Caller::User).await;
+            }
+            Plan::Impossible { total, floor } => {
+                let line = format!(
+                    "over the {} budget: {} in use, {} of it can't be stopped; nothing was stopped",
+                    memory::fmt(budget),
+                    memory::fmt(total),
+                    memory::fmt(floor)
+                );
+                self.budget_over(line, false);
+            }
+        }
+    }
+
+    /// Stop `names` in order for the budget, `for_start` naming the service being
+    /// started. Not a stop by the user, but the service leaves the wanted set: the
+    /// session to restore is the one that fit. One short line each.
+    async fn budget_stop(self: &Arc<Self>, cfg: &Config, names: &[String], for_start: Option<&str>, caller: Caller) -> Vec<OpResult> {
+        let mut out = Vec::new();
+        let mut hidden = 0;
+        for name in names {
+            // A start may have claimed it, or shutdown begun, since the plan was made.
+            if self.shutting_down.load(Ordering::SeqCst)
+                || self.in_flight.lock().unwrap().contains_key(name)
+                || self.state_of(name) != State::Running
+            {
+                continue;
+            }
+            let (mem, used) = self.with_rt(name, |r| (r.mem.filter(|m| *m > 0).or(r.last_mem).unwrap_or(0), r.last_used));
+            let ago = used.map_or("not used yet".to_string(), |t| format!("last used {} ago", memory::fmt_ago(t.elapsed().as_secs())));
+            let detail = format!("{}, {ago}", memory::fmt(mem));
+            self.session.unwant(std::slice::from_ref(name));
+            self.with_rt(name, |r| r.logs.push(&format!("── stopping: memory budget ({detail}) ──")));
+            let r = self.stop_one(cfg, name, Caller::User).await;
+            let (reply, log) = match (r.ok, for_start) {
+                (true, Some(t)) => (format!("stopped {name} to make room ({detail})"), format!("stopped {name} to make room for {t} ({detail})")),
+                (true, None) => {
+                    let l = format!("stopped {name}: over the memory budget ({detail})");
+                    (l.clone(), l)
+                }
+                (false, _) => {
+                    self.budget.lock().unwrap().failed.insert(name.clone());
+                    let l = format!("could not stop {name} for the memory budget: {}", r.line.trim_start_matches(&format!("failed {name}: ")));
+                    (l.clone(), l)
+                }
+            };
+            self.budget_event(&log);
+            if visible(cfg, name, caller) {
+                out.push(OpResult::budget(name, reply));
+            } else {
+                hidden += 1;
+            }
+        }
+        if hidden > 0 {
+            let s = if hidden == 1 { "" } else { "s" };
+            out.push(OpResult::budget(for_start.unwrap_or_default(), format!("stopped {hidden} other service{s} to make room")));
+        }
+        out
+    }
+
+    /// Mark services with an established connection on their port as used.
+    async fn mark_traffic(&self) {
+        let Some(ports) = memory::busy_ports().await else {
+            // No table on this platform: last used comes from starts and log views only.
+            self.traffic_seen.store(true, Ordering::SeqCst);
+            return;
+        };
+        let cfg = self.config();
+        let now = Instant::now();
+        let mut rt = self.rt.lock().unwrap();
+        for svc in cfg.services.values() {
+            if let (Some(p), Some(r)) = (svc.port, rt.get_mut(&svc.name))
+                && ports.contains(&p)
+                && matches!(r.state, State::Running | State::Starting)
+            {
+                r.last_used = Some(now);
+            }
+        }
+        drop(rt);
+        self.traffic_seen.store(true, Ordering::SeqCst);
+    }
+
+    /// Measure every active service: process trees with one `ps`, containers with one
+    /// `docker stats` (only when one is active) and one `compose ps` per compose file.
+    async fn sample_memory(&self) {
+        let cfg = self.config();
+        let active: Vec<(String, Kind, Option<u32>)> = {
+            let rt = self.rt.lock().unwrap();
+            cfg.services
+                .values()
+                .filter_map(|s| rt.get(&s.name).filter(|r| is_active(r.state)).map(|r| (s.name.clone(), s.kind, r.pid)))
+                .collect()
+        };
+        let mut measured: HashMap<String, u64> = HashMap::new();
+        if active.iter().any(|(_, k, pid)| *k == Kind::Process && pid.is_some())
+            && let Some(rows) = memory::process_table().await
+        {
+            for (name, _, pid) in &active {
+                if let Some(pid) = pid {
+                    measured.insert(name.clone(), memory::tree_bytes(&rows, *pid));
+                }
+            }
+        }
+        if active.iter().any(|(_, k, _)| *k != Kind::Process)
+            && let Ok(stats) = docker::stats().await
+        {
+            let mut ids: HashMap<std::path::PathBuf, Option<HashMap<String, Vec<String>>>> = HashMap::new();
+            for (name, kind, _) in &active {
+                let svc = &cfg.services[name];
+                let bytes = match kind {
+                    Kind::Docker => memory::container_bytes(&stats, svc.container.as_deref().unwrap_or_default()),
+                    Kind::Compose => {
+                        let Some(file) = &svc.compose_file else { continue };
+                        if !ids.contains_key(file) {
+                            ids.insert(file.clone(), docker::compose_ids(file).await.ok());
+                        }
+                        let found = ids[file].as_ref().and_then(|m| m.get(svc.compose_service.as_deref().unwrap_or_default()));
+                        found.and_then(|i| memory::ids_bytes(&stats, i))
+                    }
+                    Kind::Process => continue,
+                };
+                if let Some(b) = bytes {
+                    measured.insert(name.clone(), b);
+                }
+            }
+        }
+        let mut rt = self.rt.lock().unwrap();
+        for (name, r) in rt.iter_mut() {
+            r.mem = if is_active(r.state) { measured.get(name).copied() } else { None };
+            if let Some(b) = r.mem.filter(|b| *b > 0) {
+                r.last_mem = Some(b);
+            }
+        }
+    }
+
     // ---- logs and status polling ---------------------------------------------
 
     async fn tail(&self, svc: &Service, n: usize, re: Option<&Regex>) -> Vec<String> {
@@ -1045,7 +1421,17 @@ impl Core {
         tokio::spawn(async move {
             loop {
                 core.poll().await;
+                // After the poll, whose own port probes are closed by now.
+                core.mark_traffic().await;
                 tokio::time::sleep(POLL_EVERY).await;
+            }
+        });
+        let core = self.clone();
+        tokio::spawn(async move {
+            loop {
+                core.sample_memory().await;
+                core.enforce_budget().await;
+                tokio::time::sleep(MEM_EVERY).await;
             }
         });
     }
@@ -1643,6 +2029,230 @@ mod tests {
         b.stop("web").await.unwrap();
         std::fs::remove_dir_all(path_a.parent().unwrap()).ok();
         std::fs::remove_dir_all(path_b.parent().unwrap()).ok();
+    }
+
+    // ---- memory budget ---------------------------------------------------------
+
+    /// Pretend a sample measured `mb` MiB, and that the service was last used `ago` seconds ago.
+    fn fake_use(c: &Core, name: &str, mb: u64, ago: u64) {
+        // As if the connection table had been read once, which enforcing waits for.
+        c.traffic_seen.store(true, Ordering::SeqCst);
+        c.with_rt(name, |r| {
+            r.mem = Some(mb * MIB);
+            r.last_mem = Some(mb * MIB);
+            r.last_used = Some(Instant::now() - Duration::from_secs(ago));
+        });
+    }
+
+    fn lines(r: &[OpResult]) -> Vec<String> {
+        r.iter().map(|x| x.line.clone()).collect()
+    }
+
+    fn sleepers(names: &[&str], extra: &str) -> String {
+        let mut t: String = names.iter().map(|n| format!("[services.{n}]\ncmd = \"sleep 300\"\nstop_timeout = 1\n")).collect();
+        t.push_str(extra);
+        t
+    }
+
+    #[tokio::test]
+    async fn sampling_measures_a_process_tree() {
+        let c = core(&sleepers(&["a"], ""));
+        assert!(c.start("a").await.unwrap()[0].ok);
+        c.sample_memory().await;
+        let mem = c.snapshot().services[0].memory_bytes;
+        assert!(mem.is_some_and(|m| m > 0), "{mem:?}");
+        c.stop("a").await.unwrap();
+        c.sample_memory().await;
+        assert_eq!(c.snapshot().services[0].memory_bytes, None);
+        assert!(c.with_rt("a", |r| r.last_mem).is_some(), "the last sample is kept as the next start's estimate");
+    }
+
+    #[tokio::test]
+    async fn a_start_makes_room_by_stopping_the_least_recently_used() {
+        let c = core(&sleepers(&["a", "b", "c"], "[settings]\nmemory_budget_mb = 100\n"));
+        for n in ["a", "b", "c"] {
+            assert!(c.start(n).await.unwrap()[0].ok);
+        }
+        c.stop("c").await.unwrap();
+        fake_use(&c, "a", 60, 300);
+        fake_use(&c, "b", 30, 10);
+        // c used 30 MB when it last ran: 120 MB expected, so a (least recently used) goes.
+        c.with_rt("c", |r| r.last_mem = Some(30 * MIB));
+        let r = c.start("c").await.unwrap();
+        assert_eq!(lines(&r), ["stopped a to make room (60 MB, last used 5m ago)", "ok c"]);
+        assert!(r[0].budget && r[0].ok && !r[1].budget);
+        assert_eq!(c.state_of("a"), State::Stopped);
+        assert_eq!(c.state_of("b"), State::Running);
+        // A budget stop is not the user's, but the service leaves the wanted set.
+        assert!(!c.session.is_wanted("a") && c.session.is_wanted("b") && c.session.is_wanted("c"));
+        let events = c.snapshot().memory.events;
+        assert_eq!(events.iter().map(|e| e.line.as_str()).collect::<Vec<_>>(), ["stopped a to make room for c (60 MB, last used 5m ago)"]);
+        assert!(c.snapshot_as(Caller::Agent).memory.events.is_empty());
+        assert!(c.logs("a", 5, Some("memory budget")).await.unwrap()[0].contains("stopping: memory budget"));
+        c.stop("b").await.unwrap();
+        c.stop("c").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sampling_over_budget_keeps_needs_keep_alive_and_the_most_recent() {
+        let c = core(&sleepers(
+            &["db", "api", "idle", "older"],
+            "[services.keeper]\ncmd = \"sleep 300\"\nstop_timeout = 1\nkeep_alive = true\n[services.web]\ncmd = \"sleep 300\"\nstop_timeout = 1\nneeds = [\"api\"]\n[settings]\nmemory_budget_mb = 250\n",
+        ));
+        for n in ["db", "api", "idle", "older", "keeper", "web"] {
+            assert!(c.start(n).await.unwrap().iter().all(|r| r.ok));
+        }
+        // 350 MB in all. keeper is keep_alive; web is the most recently used; it needs api.
+        fake_use(&c, "keeper", 100, 9000);
+        fake_use(&c, "db", 50, 8000);
+        fake_use(&c, "api", 50, 7000);
+        fake_use(&c, "older", 50, 600);
+        fake_use(&c, "idle", 50, 60);
+        fake_use(&c, "web", 50, 1);
+        c.enforce_budget().await;
+        // db is the oldest stoppable one; then older. 250 MB left: fits.
+        assert_eq!(c.state_of("db"), State::Stopped);
+        assert_eq!(c.state_of("older"), State::Stopped);
+        for n in ["keeper", "api", "idle", "web"] {
+            assert_eq!(c.state_of(n), State::Running, "{n}");
+        }
+        let events: Vec<String> = c.snapshot().memory.events.into_iter().map(|e| e.line).collect();
+        assert_eq!(events, ["stopped db: over the memory budget (50 MB, last used 2h ago)", "stopped older: over the memory budget (50 MB, last used 10m ago)"]);
+        assert!(c.snapshot().memory.over.is_none());
+        for n in ["keeper", "api", "idle", "web"] {
+            c.stop(n).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_impossible_budget_is_reported_once_and_stops_nothing() {
+        let c = core(&sleepers(
+            &["small", "next"],
+            "[services.big]\ncmd = \"sleep 300\"\nstop_timeout = 1\nkeep_alive = true\n[settings]\nmemory_budget_mb = 100\n",
+        ));
+        for n in ["big", "small"] {
+            assert!(c.start(n).await.unwrap()[0].ok);
+        }
+        fake_use(&c, "big", 150, 100);
+        fake_use(&c, "small", 20, 900);
+        c.enforce_budget().await;
+        c.enforce_budget().await;
+        assert_eq!(c.state_of("small"), State::Running);
+        let snap = c.snapshot();
+        assert_eq!(snap.memory.events.len(), 1, "said once, not on every sample");
+        let said = "over the 100 MB budget: 170 MB in use, 150 MB of it can't be stopped; nothing was stopped";
+        assert_eq!(snap.memory.events[0].line, said);
+        assert_eq!(snap.memory.over.as_deref(), Some(said), "kept for the UI and status while it lasts");
+        // A start says so in its reply, every time, and still starts. The 10 MB it is
+        // expected to use count as unstoppable too.
+        c.with_rt("next", |r| r.last_mem = Some(10 * MIB));
+        let r = c.start("next").await.unwrap();
+        assert_eq!(lines(&r), ["100 MB budget can't be met: about 180 MB expected, 160 MB of it can't be stopped; nothing was stopped", "ok next"]);
+        assert_eq!(c.state_of("small"), State::Running);
+        for n in ["big", "small", "next"] {
+            c.stop(n).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_keeps_what_it_needs_and_a_plan_skips_what_a_newer_start_claimed() {
+        let c = core(&sleepers(&["db", "old"], "[services.web]\ncmd = \"sleep 300\"\nstop_timeout = 1\nneeds = [\"db\"]\n[settings]\nmemory_budget_mb = 100\n"));
+        for n in ["db", "old"] {
+            assert!(c.start(n).await.unwrap()[0].ok);
+        }
+        // db is the least recently used, but web needs it: old goes instead.
+        fake_use(&c, "db", 60, 900);
+        fake_use(&c, "old", 30, 60);
+        c.with_rt("web", |r| r.last_mem = Some(20 * MIB));
+        let r = c.start("web").await.unwrap();
+        assert_eq!(lines(&r)[0], "stopped old to make room (30 MB, last used 1m ago)");
+        assert_eq!(c.state_of("db"), State::Running);
+        // A plan made before a start claimed db does not stop it afterwards.
+        c.stop("web").await.unwrap();
+        let cfg = c.config();
+        let _start = c.fly(&["db".to_string()]);
+        assert!(c.budget_stop(&cfg, &["db".to_string()], None, Caller::User).await.is_empty());
+        assert_eq!(c.state_of("db"), State::Running);
+        assert!(c.session.is_wanted("db"));
+        c.stop("db").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sampling_waits_for_the_connection_table_and_clears_over_once_it_fits() {
+        let c = core(&sleepers(&["a", "b"], "[settings]\nmemory_budget_mb = 50\n"));
+        for n in ["a", "b"] {
+            assert!(c.start(n).await.unwrap()[0].ok);
+        }
+        c.with_rt("a", |r| r.mem = Some(40 * MIB));
+        c.with_rt("b", |r| r.mem = Some(40 * MIB));
+        // Before the connection table was read, every service looks unused: no stops yet.
+        c.enforce_budget().await;
+        assert_eq!((c.state_of("a"), c.state_of("b")), (State::Running, State::Running));
+        c.mark_traffic().await;
+        // Both were started (used) moments apart: b is the most recent and kept, a goes.
+        c.enforce_budget().await;
+        assert_eq!((c.state_of("a"), c.state_of("b")), (State::Stopped, State::Running));
+        // Over the budget with nothing stoppable, then back within it: the notice clears.
+        c.with_rt("b", |r| r.mem = Some(60 * MIB));
+        c.enforce_budget().await;
+        assert!(c.snapshot().memory.over.is_some());
+        c.with_rt("b", |r| r.mem = Some(10 * MIB));
+        c.enforce_budget().await;
+        assert!(c.snapshot().memory.over.is_none());
+        c.stop("b").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_open_connection_marks_a_service_used() {
+        let port = free_port();
+        let c = core(&format!("[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\nstop_timeout = 1\n"));
+        assert!(c.start("web").await.unwrap()[0].ok);
+        let before = Instant::now() - Duration::from_secs(600);
+        c.with_rt("web", |r| r.last_used = Some(before));
+        c.mark_traffic().await;
+        assert_eq!(c.with_rt("web", |r| r.last_used), Some(before), "no connection, no use");
+        let _conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.mark_traffic().await;
+        assert!(c.with_rt("web", |r| r.last_used).unwrap() > before);
+        c.stop("web").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restore_never_stops_what_it_just_restored() {
+        let path = session_path("budget");
+        write_wanted(&path, &["first", "second"]);
+        let toml = sleepers(&["first", "second", "other"], "[settings]\nrestore_on_launch = \"always\"\nmemory_budget_mb = 100\n");
+        let c = core_saving(&toml, &path);
+        c.launch().await;
+        assert!(c.start("other").await.unwrap()[0].ok);
+        // other counts as used after anything the restore starts, so it is the most recent.
+        fake_use(&c, "other", 30, 0);
+        c.with_rt("other", |r| r.last_used = Some(Instant::now() + Duration::from_secs(60)));
+        c.with_rt("first", |r| r.last_mem = Some(40 * MIB));
+        c.with_rt("second", |r| r.last_mem = Some(40 * MIB));
+        // Restoring first fits (70 MB). second would make 110 MB: first is now the least
+        // recently used, but it belongs to the restore, so other goes instead.
+        let r = c.restore().await.unwrap();
+        assert_eq!(lines(&r), ["ok first", "stopped other to make room (30 MB, last used 0s ago)", "ok second"]);
+        assert_eq!(c.state_of("first"), State::Running);
+        for n in ["first", "second", "other"] {
+            c.stop(n).await.unwrap();
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn agents_are_told_about_hidden_budget_stops_without_names() {
+        let c = core(&sleepers(&["seen"], "[services.secret]\ncmd = \"sleep 300\"\nstop_timeout = 1\nai = false\n[settings]\nmemory_budget_mb = 50\n"));
+        assert!(c.start("secret").await.unwrap()[0].ok);
+        c.stop("seen").await.unwrap();
+        fake_use(&c, "secret", 40, 100);
+        c.with_rt("seen", |r| r.last_mem = Some(20 * MIB));
+        let r = c.start_as("seen", Caller::Agent).await.unwrap();
+        assert_eq!(lines(&r), ["stopped 1 other service to make room", "ok seen"]);
+        assert_eq!(c.state_of("secret"), State::Stopped);
+        c.stop("seen").await.unwrap();
     }
 
     #[tokio::test]
