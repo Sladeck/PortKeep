@@ -1,12 +1,13 @@
 //! The supervisor: owns service state, starts and stops services, keeps status current.
 
-use crate::config::{Config, DEFAULT_STOP_TIMEOUT, Kind, Service};
+use crate::config::{Config, DEFAULT_STOP_TIMEOUT, Kind, Restore, Service};
 use crate::logs::{self, LogBuf};
+use crate::session::{self, Session};
 use crate::{docker, health, proc};
 use anyhow::{Result, anyhow, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -115,6 +116,29 @@ pub struct Snapshot {
     pub config_path: String,
     pub services: Vec<ServiceStatus>,
     pub groups: BTreeMap<String, Vec<String>>,
+    /// Empty for agents: restoring is the user's call.
+    #[serde(default)]
+    pub restore: RestoreStatus,
+}
+
+/// The previous session, as offered for restore.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RestoreStatus {
+    /// Saved services that are not running yet, in start order.
+    pub offer: Vec<String>,
+    pub restoring: bool,
+}
+
+/// What `Core::launch` found.
+#[derive(Debug, Default)]
+pub struct Launch {
+    pub mode: Restore,
+    /// Saved services still in the config, in start order.
+    pub restore: Vec<String>,
+    /// Saved services no longer in the config.
+    pub skipped: Vec<String>,
+    /// Processes an earlier core left running, being stopped.
+    pub leftovers: Vec<String>,
 }
 
 pub struct Core {
@@ -122,6 +146,7 @@ pub struct Core {
     rt: Mutex<HashMap<String, Runtime>>,
     starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     shutting_down: AtomicBool,
+    session: Session,
 }
 
 fn unix_now() -> u64 {
@@ -149,12 +174,19 @@ fn describe_exit(status: &std::io::Result<std::process::ExitStatus>) -> (bool, S
 }
 
 impl Core {
+    /// A core that saves no session.
+    #[cfg(test)]
     pub fn new(cfg: Config) -> Arc<Core> {
+        Self::with_session(cfg, Session::none())
+    }
+
+    pub fn with_session(cfg: Config, session: Session) -> Arc<Core> {
         Arc::new(Core {
             cfg: RwLock::new(Arc::new(cfg)),
             rt: Mutex::default(),
             starts: Mutex::default(),
             shutting_down: AtomicBool::new(false),
+            session,
         })
     }
 
@@ -191,14 +223,27 @@ impl Core {
     pub async fn start_as(self: &Arc<Self>, name: &str, caller: Caller) -> Result<Vec<OpResult>> {
         let cfg = self.config();
         let targets = expand_for(&cfg, name, caller)?;
+        self.want(&cfg.start_order(&targets));
+        Ok(self.start_targets(&cfg, name, &targets, caller).await)
+    }
+
+    /// Record that the user wants these running. Dependencies count too: they keep
+    /// running after the service that needed them stops.
+    fn want(&self, names: &[String]) {
+        if !self.shutting_down.load(Ordering::SeqCst) {
+            self.session.want(names);
+        }
+    }
+
+    async fn start_targets(self: &Arc<Self>, cfg: &Config, name: &str, targets: &[String], caller: Caller) -> Vec<OpResult> {
         let mut out = Vec::new();
-        for s in cfg.start_order(&targets) {
+        for s in cfg.start_order(targets) {
             let was_running = self.state_of(&s) == State::Running;
             let r = self.start_one(&s).await;
             let ok = r.ok;
             // A dependency nobody asked for that was already up is not news.
             let quiet = ok && was_running && !targets.contains(&s);
-            if visible(&cfg, &s, caller) && !quiet {
+            if visible(cfg, &s, caller) && !quiet {
                 out.push(r);
             } else if !ok {
                 // A hidden dependency failed: say so without naming it.
@@ -208,7 +253,7 @@ impl Core {
                 break;
             }
         }
-        Ok(out)
+        out
     }
 
     /// Stop a service, or a group in reverse dependency order.
@@ -220,19 +265,155 @@ impl Core {
     pub async fn stop_as(self: &Arc<Self>, name: &str, caller: Caller) -> Result<Vec<OpResult>> {
         let cfg = self.config();
         let targets = expand_for(&cfg, name, caller)?;
+        // Stopped on purpose: no longer wanted, whether or not the stop succeeds.
+        self.session.unwant(&cfg.stop_order(&targets));
+        Ok(self.stop_targets(&cfg, &targets, caller).await)
+    }
+
+    async fn stop_targets(self: &Arc<Self>, cfg: &Config, targets: &[String], caller: Caller) -> Vec<OpResult> {
         let mut out = Vec::new();
-        for s in cfg.stop_order(&targets) {
-            out.push(self.stop_one(&cfg, &s, caller).await);
+        for s in cfg.stop_order(targets) {
+            out.push(self.stop_one(cfg, &s, caller).await);
         }
-        Ok(out)
+        out
     }
 
     pub async fn restart_as(self: &Arc<Self>, name: &str, caller: Caller) -> Result<Vec<OpResult>> {
-        let stopped = self.stop_as(name, caller).await?;
+        let cfg = self.config();
+        let targets = expand_for(&cfg, name, caller)?;
+        self.want(&cfg.start_order(&targets));
+        let stopped = self.stop_targets(&cfg, &targets, caller).await;
         if stopped.iter().any(|r| !r.ok) {
             return Ok(stopped);
         }
-        self.start_as(name, caller).await
+        Ok(self.start_targets(&cfg, name, &targets, caller).await)
+    }
+
+    // ---- session restore ---------------------------------------------------
+
+    /// Once at launch, before serving: stop processes a crashed core left behind,
+    /// then follow `restore_on_launch`. With `always`, the caller runs `restore`.
+    pub async fn launch(self: &Arc<Self>) -> Launch {
+        let cfg = self.config();
+        let saved = self.session.file();
+        let mut leftovers = Vec::new();
+        for (name, p) in &saved.processes {
+            // Only a live process with the recorded start time is ours; a pid alone may be reused.
+            if session::started_at(p.pid).await.as_deref() == Some(p.started.as_str()) {
+                self.stop_leftover(name, p.pid, &cfg);
+                leftovers.push(name.clone());
+            }
+        }
+        self.session.update(|d| d.processes.retain(|n, _| leftovers.contains(n)));
+        let mode = cfg.settings.restore_on_launch;
+        let (restore, skipped) = session::plan(&cfg, &saved.wanted);
+        match mode {
+            Restore::Always | Restore::Ask => {
+                self.session.update(|d| d.wanted = restore.iter().cloned().collect());
+                self.session.set_offer(restore.clone());
+            }
+            Restore::Never => self.session.update(|d| d.wanted.clear()),
+        }
+        Launch { mode, restore, skipped, leftovers }
+    }
+
+    /// Show a leftover process as stopping and stop its tree. A start of the same
+    /// service waits for this, as it does for any stop in progress.
+    fn stop_leftover(self: &Arc<Self>, name: &str, pid: u32, cfg: &Config) {
+        let grace = cfg.services.get(name).map_or(Duration::from_secs(DEFAULT_STOP_TIMEOUT), |s| s.stop_timeout);
+        self.with_rt(name, |r| {
+            r.state = State::Stopping;
+            r.pid = Some(pid);
+            r.op_epoch += 1;
+            r.logs.push(&format!("── stopping pid {pid}, left running by an earlier PortKeep ──"));
+        });
+        let core = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            proc::terminate_group(pid, grace).await;
+            let gone = !proc::group_alive(pid);
+            core.with_rt(&name, |r| {
+                if r.pid == Some(pid) && r.state == State::Stopping {
+                    r.op_epoch += 1;
+                    if gone {
+                        r.state = State::Stopped;
+                        r.pid = None;
+                        r.port_open = false;
+                    } else {
+                        r.state = State::Failed;
+                        r.error = Some(format!("process group {pid} did not exit"));
+                    }
+                }
+            });
+            if gone {
+                core.session.gone(&name, pid);
+            }
+        });
+    }
+
+    /// Start the services offered for restore, dependencies first. Unlike `start`,
+    /// a failure skips only the services that need the failed one.
+    pub async fn restore(self: &Arc<Self>) -> Result<Vec<OpResult>> {
+        if !self.session.begin_restore() {
+            bail!("a restore is already running");
+        }
+        // Cleared also if the restore panics, or every later restore would be refused.
+        struct Done<'a>(&'a Session);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.end_restore();
+            }
+        }
+        let _done = Done(&self.session);
+        let names = self.session.take_offer();
+        Ok(self.restore_names(&names).await)
+    }
+
+    async fn restore_names(self: &Arc<Self>, names: &[String]) -> Vec<OpResult> {
+        let cfg = self.config();
+        let targets: Vec<String> = names.iter().filter(|n| cfg.services.contains_key(*n)).cloned().collect();
+        let mut done = BTreeSet::new();
+        let mut failed = BTreeSet::new();
+        let mut out = Vec::new();
+        // Target by target, so one the user stops while an earlier one is starting is skipped.
+        for t in cfg.start_order(&targets).into_iter().filter(|n| targets.contains(n)) {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            if !self.session.is_wanted(&t) {
+                continue;
+            }
+            let chain = cfg.start_order(std::slice::from_ref(&t));
+            self.want(&chain);
+            for s in chain {
+                if !done.insert(s.clone()) {
+                    continue;
+                }
+                if let Some(dep) = cfg.services[&s].needs.iter().find(|n| failed.contains(*n)) {
+                    out.push(OpResult::failed(&s, &format!("not started: {dep} failed"), vec![]));
+                    failed.insert(s);
+                    continue;
+                }
+                let was_running = self.state_of(&s) == State::Running;
+                let r = self.start_one(&s).await;
+                if !r.ok {
+                    failed.insert(s);
+                    out.push(r);
+                } else if !was_running {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    /// Drop the restore offer. Saved services that are not running stop being wanted.
+    pub fn dismiss_restore(&self) -> Vec<String> {
+        let offer = self.session.take_offer();
+        let idle: Vec<String> =
+            offer.into_iter().filter(|n| !matches!(self.state_of(n), State::Running | State::Starting)).collect();
+        self.session.unwant(&idle);
+        idle
     }
 
     #[cfg(test)]
@@ -299,7 +480,21 @@ impl Core {
             .map(|(g, m)| (g.clone(), m.iter().filter(|n| visible(&cfg, n, caller)).cloned().collect::<Vec<_>>()))
             .filter(|(_, m)| !m.is_empty())
             .collect();
-        Snapshot { config_path: cfg.path.display().to_string(), services, groups }
+        let restore = if caller == Caller::User {
+            let offer = self
+                .session
+                .offer()
+                .into_iter()
+                .filter(|n| {
+                    cfg.services.contains_key(n)
+                        && !matches!(rt.get(n).map(|r| r.state).unwrap_or_default(), State::Running | State::Starting)
+                })
+                .collect();
+            RestoreStatus { offer, restoring: self.session.restoring() }
+        } else {
+            RestoreStatus::default()
+        };
+        Snapshot { config_path: cfg.path.display().to_string(), services, groups, restore }
     }
 
     /// Re-read the config file. Running processes whose service was removed, or whose
@@ -369,6 +564,7 @@ impl Core {
             set.spawn(proc::terminate_group(pid, grace));
         }
         while set.join_next().await.is_some() {}
+        self.session.update(|d| d.processes.retain(|_, p| proc::group_alive(p.pid)));
     }
 
     // ---- start -------------------------------------------------------------
@@ -475,9 +671,23 @@ impl Core {
         let watch_name = name.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
-            core.on_exit(&watch_name, generation, pid, &status);
+            let leftover = core.on_exit(&watch_name, generation, pid, &status);
             let _ = tx.send(true);
+            // The leader died on its own: clean up anything it left in its group.
+            if leftover {
+                proc::terminate_group(pid, Duration::from_secs(5)).await;
+            }
+            if !proc::group_alive(pid) {
+                core.session.gone(&watch_name, pid);
+            }
         });
+        // Recorded so a later launch can stop it if this core dies without cleaning up.
+        if self.session.enabled()
+            && let Some(started) = session::started_at(pid).await
+            && self.with_rt(&name, |r| r.generation == generation && r.pid == Some(pid))
+        {
+            self.session.spawned(&name, pid, started);
+        }
 
         match self.wait_ready(svc, Some(rx), seq, unix_now()).await {
             Ok(()) => {
@@ -502,7 +712,8 @@ impl Core {
         }
     }
 
-    fn on_exit(&self, name: &str, generation: u64, pid: u32, status: &std::io::Result<std::process::ExitStatus>) {
+    /// Returns whether the leader died on its own and left members in its group.
+    fn on_exit(&self, name: &str, generation: u64, pid: u32, status: &std::io::Result<std::process::ExitStatus>) -> bool {
         let (success, desc) = describe_exit(status);
         let unexpected = self.with_rt(name, |r| {
             if r.generation != generation {
@@ -524,10 +735,7 @@ impl Core {
             }
             true
         });
-        // The leader died on its own: clean up anything it left in its group.
-        if unexpected && proc::group_alive(pid) {
-            tokio::spawn(proc::terminate_group(pid, Duration::from_secs(5)));
-        }
+        unexpected && proc::group_alive(pid)
     }
 
     fn pipe_logs(self: &Arc<Self>, name: &str, mut reader: Box<dyn AsyncRead + Unpin + Send>) {
@@ -779,6 +987,7 @@ impl Core {
         if survived {
             bail!("process group {pid} did not exit");
         }
+        self.session.gone(&svc.name, pid);
         Ok(true)
     }
 
@@ -1209,6 +1418,231 @@ mod tests {
         let c = core(&format!("[services.web]\ncmd = \"sleep 5\"\nport = {port}\n"));
         let r = c.start("web").await.unwrap();
         assert!(r[0].line.contains("already in use"), "{}", r[0].line);
+    }
+
+    // ---- session restore -------------------------------------------------------
+
+    fn session_path(test: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pk-restore-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("session.json")
+    }
+
+    fn core_saving(toml: &str, path: &std::path::Path) -> Reaper {
+        let cfg = Config::parse_str(toml, &std::env::temp_dir()).unwrap();
+        Reaper(Core::with_session(cfg, Session::open_at(path, std::path::Path::new("/test.toml")).unwrap()))
+    }
+
+    fn saved(path: &std::path::Path) -> session::SessionFile {
+        session::load(path).unwrap()
+    }
+
+    fn wanted(path: &std::path::Path) -> Vec<String> {
+        saved(path).wanted.into_iter().collect()
+    }
+
+    fn write_wanted(path: &std::path::Path, names: &[&str]) {
+        let data = session::SessionFile { wanted: names.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+        session::save(path, &data).unwrap();
+    }
+
+    async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while !f() {
+            assert!(Instant::now() < end, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn two_servers(p1: u16, p2: u16, mode: &str) -> String {
+        format!(
+            r#"
+            [services.db]
+            cmd = "exec python3 -m http.server {p1} --bind 127.0.0.1"
+            port = {p1}
+            stop_timeout = 1
+            [services.api]
+            cmd = "exec python3 -m http.server {p2} --bind 127.0.0.1"
+            port = {p2}
+            needs = ["db"]
+            stop_timeout = 1
+            [settings]
+            restore_on_launch = "{mode}"
+        "#
+        )
+    }
+
+    #[tokio::test]
+    async fn saved_session_records_intent_not_observation() {
+        let path = session_path("intent");
+        let (p1, p2) = (free_port(), free_port());
+        let toml = format!(
+            "{}\n[services.idle]\ncmd = \"sleep 300\"\nstop_timeout = 1\n[services.bad]\ncmd = \"exit 1\"\n",
+            two_servers(p1, p2, "ask")
+        );
+        let c = core_saving(&toml, &path);
+        // Dependencies count as wanted: they keep running after what needed them stops.
+        assert!(c.start("api").await.unwrap().iter().all(|r| r.ok));
+        assert_eq!(wanted(&path), ["api", "db"]);
+        assert!(c.start("idle").await.unwrap()[0].ok);
+        assert_eq!(saved(&path).processes.keys().collect::<Vec<_>>(), ["api", "db", "idle"]);
+
+        // A crash is not a stop: still wanted, and its process is no longer tracked.
+        let pid = c.with_rt("idle", |r| r.pid).unwrap();
+        proc::signal_group(pid, true);
+        until("idle to fail", 5, || c.state_of("idle") == State::Failed).await;
+        until("idle to be forgotten", 5, || !saved(&path).processes.contains_key("idle")).await;
+        assert_eq!(wanted(&path), ["api", "db", "idle"]);
+
+        // A start that fails still says what the user asked for.
+        assert!(!c.start("bad").await.unwrap()[0].ok);
+        assert!(wanted(&path).contains(&"bad".to_string()));
+
+        // Stopping on purpose drops it, also when acknowledging a failure.
+        c.stop("api").await.unwrap();
+        c.stop("bad").await.unwrap();
+        assert_eq!(wanted(&path), ["db", "idle"]);
+        assert_eq!(saved(&path).processes.keys().collect::<Vec<_>>(), ["db"]);
+
+        // Quitting stops the processes but keeps the wanted set for the next launch.
+        c.shutdown().await;
+        assert_eq!(wanted(&path), ["db", "idle"]);
+        assert!(saved(&path).processes.is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn launch_always_restores_in_dependency_order_and_skips_removed_services() {
+        let path = session_path("always");
+        write_wanted(&path, &["api", "db", "removed"]);
+        let (p1, p2) = (free_port(), free_port());
+        let c = core_saving(&two_servers(p1, p2, "always"), &path);
+        let launch = c.launch().await;
+        assert_eq!((launch.mode, launch.restore.clone(), launch.skipped.clone()), (Restore::Always, vec!["db".into(), "api".into()], vec!["removed".into()]));
+        assert_eq!(wanted(&path), ["api", "db"]);
+        let r = c.restore().await.unwrap();
+        assert_eq!(r.iter().map(|x| x.line.as_str()).collect::<Vec<_>>(), [format!("ok db :{p1}"), format!("ok api :{p2}")]);
+        assert!(c.snapshot().restore.offer.is_empty());
+        assert!(c.restore().await.unwrap().is_empty(), "a second restore has nothing left to do");
+        c.stop("api").await.unwrap();
+        c.stop("db").await.unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn launch_ask_offers_until_restored_started_or_dismissed() {
+        let path = session_path("ask");
+        write_wanted(&path, &["api", "db"]);
+        let (p1, p2) = (free_port(), free_port());
+        let c = core_saving(&two_servers(p1, p2, "ask"), &path);
+        c.launch().await;
+        assert_eq!(c.state_of("db"), State::Stopped);
+        assert_eq!(c.snapshot().restore.offer, ["db", "api"]);
+        assert!(c.snapshot_as(Caller::Agent).restore.offer.is_empty(), "agents are not offered a restore");
+        // Starting a saved service by hand takes it out of the offer.
+        assert!(c.start("db").await.unwrap()[0].ok);
+        assert_eq!(c.snapshot().restore.offer, ["api"]);
+        // Dismissing forgets what is not running, and keeps what is.
+        assert_eq!(c.dismiss_restore(), ["api"]);
+        assert!(c.snapshot().restore.offer.is_empty());
+        assert_eq!(wanted(&path), ["db"]);
+        c.stop("db").await.unwrap();
+
+        // Unanswered, the offer survives another launch; restoring it starts everything.
+        write_wanted(&path, &["api", "db"]);
+        drop(c);
+        let c = core_saving(&two_servers(p1, p2, "ask"), &path);
+        c.launch().await;
+        let r = c.restore().await.unwrap();
+        assert!(r.iter().all(|x| x.ok) && r.len() == 2, "{r:?}");
+        assert_eq!(c.state_of("api"), State::Running);
+        c.stop("api").await.unwrap();
+        c.stop("db").await.unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn launch_never_starts_nothing_and_forgets_the_session() {
+        let path = session_path("never");
+        write_wanted(&path, &["api", "db"]);
+        let c = core_saving(&two_servers(free_port(), free_port(), "never"), &path);
+        let launch = c.launch().await;
+        assert_eq!(launch.mode, Restore::Never);
+        assert!(c.snapshot().restore.offer.is_empty());
+        assert!(c.restore().await.unwrap().is_empty());
+        assert_eq!(c.state_of("db"), State::Stopped);
+        assert!(wanted(&path).is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn restore_skips_only_what_needs_a_failed_service() {
+        let path = session_path("deps");
+        write_wanted(&path, &["bad", "needs-bad", "fine"]);
+        let toml = "[services.bad]\ncmd = \"exit 1\"\n[services.needs-bad]\ncmd = \"sleep 300\"\nneeds = [\"bad\"]\n[services.fine]\ncmd = \"sleep 300\"\nstop_timeout = 1\n[settings]\nrestore_on_launch = \"always\"\n";
+        let c = core_saving(toml, &path);
+        c.launch().await;
+        let r = c.restore().await.unwrap();
+        let lines: Vec<&str> = r.iter().map(|x| x.line.as_str()).collect();
+        assert!(lines[0].starts_with("failed bad:"), "{lines:?}");
+        assert_eq!(&lines[1..], ["ok fine", "failed needs-bad: not started: bad failed"]);
+        assert_eq!(c.state_of("needs-bad"), State::Stopped);
+        // Still wanted: a failure is not a stop.
+        assert_eq!(wanted(&path), ["bad", "fine", "needs-bad"]);
+        c.stop("fine").await.unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_service_stopped_during_a_restore_is_not_started_by_it() {
+        let path = session_path("stop-during");
+        write_wanted(&path, &["slow", "web"]);
+        let toml = "[services.slow]\ncmd = \"sleep 1; echo up; sleep 300\"\nready = { log = \"up\", timeout = 10 }\nstop_timeout = 1\n[services.web]\ncmd = \"sleep 300\"\nstop_timeout = 1\n[settings]\nrestore_on_launch = \"always\"\n";
+        let c = core_saving(toml, &path);
+        c.launch().await;
+        let c2 = c.clone();
+        let restore = tokio::spawn(async move { c2.restore().await.unwrap() });
+        until("slow to start", 5, || c.state_of("slow") == State::Starting).await;
+        assert!(c.stop("web").await.unwrap()[0].line.contains("was not running"));
+        let r = restore.await.unwrap();
+        assert_eq!(r.iter().map(|x| x.line.as_str()).collect::<Vec<_>>(), ["ok slow"]);
+        assert_eq!(c.state_of("web"), State::Stopped);
+        assert_eq!(wanted(&path), ["slow"]);
+        c.stop("slow").await.unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn launch_stops_processes_a_crashed_core_left_behind() {
+        let path_a = session_path("crash-a");
+        let path_b = session_path("crash-b");
+        let port = free_port();
+        let toml = format!(
+            "[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\nstop_timeout = 1\n[settings]\nrestore_on_launch = \"always\"\n"
+        );
+        let a = core_saving(&toml, &path_a);
+        assert!(a.start("web").await.unwrap()[0].ok);
+        let old_pid = a.with_rt("web", |r| r.pid).unwrap();
+        // Core A "crashes": no shutdown. Core B finds its file, plus an entry whose pid
+        // is alive (this test process) but whose start time does not match.
+        let mut file = saved(&path_a);
+        file.processes.insert("other".into(), session::Spawned { pid: std::process::id(), started: "not ours".into() });
+        session::save(&path_b, &file).unwrap();
+        let b = core_saving(&toml, &path_b);
+        let launch = b.launch().await;
+        assert_eq!(launch.leftovers, ["web"]);
+        assert_eq!(b.state_of("web"), State::Stopping);
+        // The restore waits for the leftover to go, then starts a fresh one on the same port.
+        let r = b.restore().await.unwrap();
+        assert!(r[0].ok, "{r:?}");
+        let new_pid = b.with_rt("web", |r| r.pid).unwrap();
+        assert_ne!(new_pid, old_pid);
+        assert!(!proc::group_alive(old_pid));
+        assert_eq!(saved(&path_b).processes.keys().collect::<Vec<_>>(), ["web"]);
+        b.stop("web").await.unwrap();
+        std::fs::remove_dir_all(path_a.parent().unwrap()).ok();
+        std::fs::remove_dir_all(path_b.parent().unwrap()).ok();
     }
 
     #[tokio::test]

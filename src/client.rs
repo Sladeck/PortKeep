@@ -133,6 +133,16 @@ impl Client {
     /// `verb` is start, stop or restart. Blocks until the core has finished.
     /// Log-tail lines of a failure are cut to `max_line` characters.
     pub async fn action(&self, verb: &str, name: &str, max_line: usize) -> Result<String, String> {
+        self.op(&format!("/api/{verb}/{}", escape(name)), max_line).await
+    }
+
+    /// Start the services of the previous session that are not running yet.
+    pub async fn restore(&self) -> Result<String, String> {
+        let out = self.op("/api/restore", usize::MAX).await?;
+        Ok(if out.is_empty() { "nothing to restore".into() } else { out })
+    }
+
+    async fn op(&self, path: &str, max_line: usize) -> Result<String, String> {
         #[derive(Deserialize)]
         struct OpReply {
             ok: bool,
@@ -140,7 +150,7 @@ impl Client {
             results: Vec<OpResult>,
             error: Option<String>,
         }
-        let r = self.post(&format!("/api/{verb}/{}", escape(name))).await?;
+        let r = self.post(path).await?;
         let reply: OpReply = self.parse(&r)?;
         if let Some(e) = reply.error {
             return Err(e);

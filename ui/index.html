@@ -63,10 +63,13 @@
   #logs input, #logs select { font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); min-height: 30px; }
   #logs pre { margin: 0; padding: 12px; height: 360px; overflow: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
   #toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; max-width: 460px; z-index: 10; }
-  .toast { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--ok); border-radius: 8px; padding: 10px 12px; box-shadow: 0 6px 20px rgba(0,0,0,0.12); font-size: 13px; }
+  .toast { white-space: pre-line; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--ok); border-radius: 8px; padding: 10px 12px; box-shadow: 0 6px 20px rgba(0,0,0,0.12); font-size: 13px; }
   .toast.bad { border-left-color: var(--bad); }
   .toast pre { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--muted); max-height: 180px; overflow: auto; }
   .toast .x { float: right; border: none; background: none; min-height: 0; padding: 0 0 0 8px; color: var(--muted); }
+  .banner { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 12px; margin-top: 4px; }
+  .banner[hidden] { display: none; }
+  .banner .text { flex: 1; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 </style>
 </head>
@@ -77,6 +80,11 @@
   <button id="reload" title="Re-read the config file">Reload config</button>
 </header>
 <main>
+  <div class="banner" id="restore" role="region" aria-label="Previous session" hidden>
+    <span class="text" id="restore-text"></span>
+    <button class="primary" id="restore-yes">Restore</button>
+    <button id="restore-no">Dismiss</button>
+  </div>
   <div id="groups-wrap" hidden>
     <h2>Groups</h2>
     <div class="groups" id="groups"></div>
@@ -175,9 +183,20 @@ function render() {
   if (key) document.querySelector(key)?.focus();
 }
 
+function drawRestore() {
+  const r = snap.restore || { offer: [], restoring: false };
+  const restoring = r.restoring || busy.has("#restore");
+  $("restore").hidden = !restoring && r.offer.length === 0;
+  $("restore-text").textContent = restoring
+    ? "Restoring the previous session…"
+    : `Restore the previous session? ${r.offer.join(", ")}`;
+  $("restore-yes").hidden = $("restore-no").hidden = restoring;
+}
+
 function draw() {
   if (!snap) return;
   $("cfgpath").textContent = snap.config_path;
+  drawRestore();
   const byName = Object.fromEntries(snap.services.map((s) => [s.name, s]));
 
   const groups = Object.entries(snap.groups);
@@ -267,6 +286,23 @@ $("follow").onclick = () => {
 };
 $("grep").oninput = () => loadLogs();
 $("lines").onchange = () => loadLogs();
+$("restore-yes").onclick = async () => {
+  busy.add("#restore"); render();
+  try {
+    const r = await api("POST", "/api/restore");
+    if (r.error) toast(false, r.error);
+    else if (r.results.length) {
+      const failed = r.results.filter((x) => !x.ok);
+      toast(!failed.length, r.results.map((x) => x.line).join("\n"), failed.flatMap((x) => x.log_tail || []).join("\n"));
+    }
+  } catch (e) { toast(false, `restore: ${e.message}`); }
+  busy.delete("#restore");
+  await refresh();
+};
+$("restore-no").onclick = async () => {
+  await api("POST", "/api/restore/dismiss").catch(() => null);
+  await refresh();
+};
 $("reload").onclick = async () => {
   const r = await api("POST", "/api/reload");
   if (r.ok) toast(true, ["Config reloaded", ...r.notes].join("\n"));

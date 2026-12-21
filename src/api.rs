@@ -36,6 +36,8 @@ pub fn router(core: Arc<Core>, port: u16) -> Router {
         .route("/api/restart/{name}", post(restart))
         .route("/api/logs/{name}", get(logs))
         .route("/api/reload", post(reload))
+        .route("/api/restore", post(restore))
+        .route("/api/restore/dismiss", post(dismiss))
         .layer(middleware::from_fn_with_state(port, guard))
         .with_state(core)
 }
@@ -107,6 +109,30 @@ async fn stop(State(core): State<Arc<Core>>, headers: HeaderMap, Path(name): Pat
 async fn restart(State(core): State<Arc<Core>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
     let who = caller(&headers);
     detached(async move { core.restart_as(&name, who).await }).await
+}
+
+/// Agents never restore: the previous session is the user's to bring back.
+fn agents_refused(headers: &HeaderMap) -> Option<Response> {
+    (caller(headers) == Caller::Agent)
+        .then(|| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": "restore is not available to agents" }))).into_response())
+}
+
+async fn restore(State(core): State<Arc<Core>>, headers: HeaderMap) -> Response {
+    if let Some(r) = agents_refused(&headers) {
+        return r;
+    }
+    match tokio::spawn(async move { core.restore().await }).await {
+        Ok(Ok(results)) => op_response(Ok(results)),
+        Ok(Err(e)) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+    }
+}
+
+async fn dismiss(State(core): State<Arc<Core>>, headers: HeaderMap) -> Response {
+    if let Some(r) = agents_refused(&headers) {
+        return r;
+    }
+    Json(json!({ "ok": true, "dismissed": core.dismiss_restore() })).into_response()
 }
 
 #[derive(Deserialize)]

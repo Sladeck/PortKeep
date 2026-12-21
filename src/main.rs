@@ -22,6 +22,7 @@ mod health;
 mod logs;
 mod mcp;
 mod proc;
+mod session;
 mod text;
 
 use config::Config;
@@ -39,17 +40,18 @@ Usage:
   portkeep restart NAME            Restart a service or group; waits until ready
   portkeep logs NAME [-n N] [--grep REGEX]
                                    Recent log lines (default 20)
+  portkeep restore                 Start what was running before the last quit, reboot or crash
   portkeep mcp                     MCP server on stdio, for AI agents
   portkeep check                   Validate the config and print start order
 
 Options:
   --config PATH   Config file (default: $PORTKEEP_CONFIG or ~/.config/portkeep/config.toml)
   --port N        Core API port (default: api_port from the config, else 7717)
-  --json          Raw JSON instead of text (status, start, stop, restart, logs)
+  --json          Raw JSON instead of text (status, start, stop, restart, logs, restore)
 
 Exit codes: 0 ok, 1 failed or PortKeep not running, 2 bad usage.";
 
-const COMMANDS: &[&str] = &["serve", "check", "mcp", "status", "start", "stop", "restart", "logs"];
+const COMMANDS: &[&str] = &["serve", "check", "mcp", "status", "start", "stop", "restart", "logs", "restore"];
 
 struct Args {
     command: String,
@@ -127,6 +129,8 @@ async fn cli(args: &Args) -> ExitCode {
         ("status", false) => c.status(args.positional.first().map(String::as_str)).await,
         ("logs", true) => c.raw("GET", &client::logs_path(name, lines, grep)).await,
         ("logs", false) => c.logs(name, lines, grep, usize::MAX).await,
+        ("restore", true) => c.raw("POST", "/api/restore").await,
+        ("restore", false) => c.restore().await,
         (verb, true) => c.raw("POST", &format!("/api/{verb}/{}", client::escape(name))).await,
         (verb, false) => c.action(verb, name, usize::MAX).await,
     };
@@ -228,9 +232,19 @@ async fn serve(args: Args) -> ExitCode {
     if !args.config.exists() {
         say!("note: no config at {}; starting with no services", args.config.display());
     }
-    let core = core::Core::new(cfg);
+    // Locked only once the port is ours: a second PortKeep on the same port has exited by now.
+    let session = match session::Session::open(&args.config) {
+        Ok(s) => s,
+        Err(e) => {
+            say!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let core = core::Core::with_session(cfg, session);
+    let launch = core.launch().await;
     core.spawn_monitor();
     out!("PortKeep running at http://127.0.0.1:{port}  (config: {})", args.config.display());
+    report_launch(&core, launch);
 
     let app = api::router(core.clone(), port);
     // No graceful drain: a blocking start could hold the exit for minutes.
@@ -252,6 +266,35 @@ async fn serve(args: Args) -> ExitCode {
             say!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Say what the launch found and, with `restore_on_launch = "always"`, restore in the background.
+fn report_launch(core: &std::sync::Arc<core::Core>, launch: core::Launch) {
+    for name in &launch.leftovers {
+        say!("stopping {name}: left running by an earlier PortKeep");
+    }
+    for name in &launch.skipped {
+        say!("not restoring {name}: no longer in the config");
+    }
+    if launch.restore.is_empty() {
+        return;
+    }
+    let list = launch.restore.join(", ");
+    match launch.mode {
+        config::Restore::Always => {
+            out!("restoring the previous session: {list}");
+            let core = core.clone();
+            tokio::spawn(async move {
+                if let Ok(results) = core.restore().await {
+                    for r in results {
+                        out!("{}", r.line);
+                    }
+                }
+            });
+        }
+        config::Restore::Ask => out!("previous session: {list}. Restore it from the web UI or with: portkeep restore"),
+        config::Restore::Never => {}
     }
 }
 

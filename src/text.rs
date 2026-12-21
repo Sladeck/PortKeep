@@ -47,7 +47,16 @@ pub fn status(snap: &Snapshot, name: Option<&str>) -> Result<String, String> {
     if list.is_empty() {
         return Ok("no services configured".into());
     }
-    Ok(list.iter().map(|s| service_line(s)).collect::<Vec<_>>().join("\n"))
+    let mut lines: Vec<String> = list.iter().map(|s| service_line(s)).collect();
+    // Only users get a restore offer; agents' snapshots carry none.
+    if name.is_none() {
+        if snap.restore.restoring {
+            lines.push("restoring the previous session…".into());
+        } else if !snap.restore.offer.is_empty() {
+            lines.push(format!("previous session not restored: {} (portkeep restore)", snap.restore.offer.join(", ")));
+        }
+    }
+    Ok(lines.join("\n"))
 }
 
 fn cut(line: &str, max: usize) -> String {
@@ -112,7 +121,17 @@ mod tests {
                 svc("shop-web", State::Failed, Some(3000), false, Some("exited with code 1")),
             ],
             groups,
+            restore: Default::default(),
         }
+    }
+
+    #[test]
+    fn restore_offer_is_listed_after_all_services_only() {
+        let mut s = snap();
+        s.restore.offer = vec!["db".into(), "shop-web".into()];
+        let all = status(&s, None).unwrap();
+        assert_eq!(all.lines().last().unwrap(), "previous session not restored: db, shop-web (portkeep restore)");
+        assert_eq!(status(&s, Some("db")).unwrap(), "db stopped");
     }
 
     #[test]
