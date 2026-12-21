@@ -1,0 +1,39 @@
+# PortKeep demo config: one of each service type.
+#   cargo run -- --config examples/demo.toml
+# Ports 18001, 18002, 18080 and 18081 must be free.
+
+[services.demo-cache]
+type = "docker"
+container = "portkeep-demo-cache"   # docker create --name portkeep-demo-cache -p 18080:80 nginx:stable-alpine
+port = 18080
+keep_alive = true
+
+[services.demo-static]
+type = "compose"
+file = "demo/compose.yaml"
+service = "static"
+port = 18081
+
+[services.demo-api]
+dir = "demo"
+cmd = "python3 -u -m http.server 18001 --bind 127.0.0.1"
+port = 18001
+needs = ["demo-cache"]
+
+[services.demo-web]
+dir = "demo"
+cmd = "node web.js"
+env = { PORT = "18002" }
+port = 18002
+needs = ["demo-api"]
+ready = { http = "http://localhost:18002/", timeout = 20 }
+
+[services.demo-broken]
+cmd = "echo 'connecting to db...'; echo 'Error: DATABASE_URL is not set' >&2; exit 1"
+port = 18003
+
+[groups]
+demo = ["demo-web", "demo-api", "demo-cache", "demo-static"]
+
+[settings]
+api_port = 17717

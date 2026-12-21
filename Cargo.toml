@@ -1,0 +1,15 @@
+[package]
+name = "portkeep"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = "0.8.9"
+libc = "0.2.192"
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["full"] }
+toml = "1.2.3"

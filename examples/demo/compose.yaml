@@ -1,0 +1,7 @@
+# Demo Compose service. Uses a local image only (no pulls).
+services:
+  static:
+    image: nginx:stable-alpine
+    pull_policy: never
+    ports:
+      - "18081:80"

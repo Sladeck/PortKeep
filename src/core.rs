@@ -1,0 +1,1065 @@
+//! The supervisor: owns service state, starts and stops services, keeps status current.
+
+use crate::config::{Config, DEFAULT_STOP_TIMEOUT, Kind, Service};
+use crate::logs::{self, LogBuf};
+use crate::{docker, health, proc};
+use anyhow::{Result, anyhow, bail};
+use regex::Regex;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+
+const POLL_EVERY: Duration = Duration::from_secs(2);
+const MAX_PENDING_LINE: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    #[default]
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Failed,
+}
+
+#[derive(Default)]
+struct Runtime {
+    state: State,
+    /// Bumped on every start so late events from an old process are ignored.
+    generation: u64,
+    pid: Option<u32>,
+    started_at: Option<SystemTime>,
+    error: Option<String>,
+    note: Option<String>,
+    port_open: bool,
+    /// Set by an explicit stop, so an exit is not reported as a failure.
+    stop_requested: bool,
+    /// Counts stops, so a start still queued behind the start lock can tell it was cancelled.
+    stop_seq: u64,
+    /// Bumped whenever an operation changes state; a status poll sampled before the
+    /// change is discarded instead of overwriting it.
+    op_epoch: u64,
+    exited: Option<watch::Receiver<bool>>,
+    logs: LogBuf,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpResult {
+    pub name: String,
+    pub ok: bool,
+    pub line: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub log_tail: Vec<String>,
+}
+
+impl OpResult {
+    fn ok(svc: &Service, suffix: &str) -> Self {
+        let port = svc.port.map(|p| format!(" :{p}")).unwrap_or_default();
+        OpResult { name: svc.name.clone(), ok: true, line: format!("ok {}{port}{suffix}", svc.name), log_tail: vec![] }
+    }
+    fn failed(name: &str, reason: &str, log_tail: Vec<String>) -> Self {
+        OpResult { name: name.into(), ok: false, line: format!("failed {name}: {reason}"), log_tail }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    pub kind: Kind,
+    pub state: State,
+    pub port: Option<u16>,
+    pub port_open: bool,
+    pub pid: Option<u32>,
+    pub uptime_secs: Option<u64>,
+    pub error: Option<String>,
+    pub note: Option<String>,
+    pub needs: Vec<String>,
+    pub groups: Vec<String>,
+    pub keep_alive: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Snapshot {
+    pub config_path: String,
+    pub services: Vec<ServiceStatus>,
+    pub groups: BTreeMap<String, Vec<String>>,
+}
+
+pub struct Core {
+    cfg: RwLock<Arc<Config>>,
+    rt: Mutex<HashMap<String, Runtime>>,
+    starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    shutting_down: AtomicBool,
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn describe_exit(status: &std::io::Result<std::process::ExitStatus>) -> (bool, String) {
+    match status {
+        Err(e) => (false, format!("lost track of process: {e}")),
+        Ok(s) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                if let Some(sig) = s.signal() {
+                    return (false, format!("killed by signal {sig}"));
+                }
+            }
+            match s.code() {
+                Some(0) => (true, "exited with code 0".into()),
+                Some(c) => (false, format!("exited with code {c}")),
+                None => (false, "exited".into()),
+            }
+        }
+    }
+}
+
+impl Core {
+    pub fn new(cfg: Config) -> Arc<Core> {
+        Arc::new(Core {
+            cfg: RwLock::new(Arc::new(cfg)),
+            rt: Mutex::default(),
+            starts: Mutex::default(),
+            shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    pub fn config(&self) -> Arc<Config> {
+        self.cfg.read().unwrap().clone()
+    }
+
+    fn with_rt<R>(&self, name: &str, f: impl FnOnce(&mut Runtime) -> R) -> R {
+        let mut map = self.rt.lock().unwrap();
+        f(map.entry(name.to_string()).or_default())
+    }
+
+    fn state_of(&self, name: &str) -> State {
+        self.rt.lock().unwrap().get(name).map(|r| r.state).unwrap_or_default()
+    }
+
+    fn log(&self, name: &str, line: &str) {
+        self.with_rt(name, |r| r.logs.push(line));
+    }
+
+    fn start_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.starts.lock().unwrap().entry(name.to_string()).or_default().clone()
+    }
+
+    // ---- public operations -------------------------------------------------
+
+    /// Start a service or group, dependencies first. Blocks until each is ready.
+    /// Stops at the first failure.
+    pub async fn start(self: &Arc<Self>, name: &str) -> Result<Vec<OpResult>> {
+        let cfg = self.config();
+        let targets = cfg.expand(name)?;
+        let mut out = Vec::new();
+        for s in cfg.start_order(&targets) {
+            let r = self.start_one(&s).await;
+            let ok = r.ok;
+            out.push(r);
+            if !ok {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stop a service, or a group in reverse dependency order.
+    pub async fn stop(self: &Arc<Self>, name: &str) -> Result<Vec<OpResult>> {
+        let cfg = self.config();
+        let targets = cfg.expand(name)?;
+        let mut out = Vec::new();
+        for s in cfg.stop_order(&targets) {
+            out.push(self.stop_one(&cfg, &s).await);
+        }
+        Ok(out)
+    }
+
+    pub async fn restart(self: &Arc<Self>, name: &str) -> Result<Vec<OpResult>> {
+        let stopped = self.stop(name).await?;
+        if stopped.iter().any(|r| !r.ok) {
+            return Ok(stopped);
+        }
+        self.start(name).await
+    }
+
+    pub async fn logs(&self, name: &str, lines: usize, grep: Option<&str>) -> Result<Vec<String>> {
+        let cfg = self.config();
+        let svc = cfg.services.get(name).ok_or_else(|| anyhow!("unknown service '{name}'"))?;
+        let re = grep.filter(|g| !g.is_empty()).map(logs::grep_regex);
+        Ok(self.tail(svc, lines, re.as_ref()).await)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let cfg = self.config();
+        let rt = self.rt.lock().unwrap();
+        let now = SystemTime::now();
+        let services = cfg
+            .services
+            .values()
+            .map(|s| {
+                let r = rt.get(&s.name);
+                let state = r.map(|r| r.state).unwrap_or_default();
+                let uptime = match state {
+                    State::Running | State::Starting | State::Stopping => r
+                        .and_then(|r| r.started_at)
+                        .and_then(|t| now.duration_since(t).ok())
+                        .map(|d| d.as_secs()),
+                    _ => None,
+                };
+                ServiceStatus {
+                    name: s.name.clone(),
+                    kind: s.kind,
+                    state,
+                    port: s.port,
+                    port_open: r.is_some_and(|r| r.port_open),
+                    pid: r.and_then(|r| r.pid),
+                    uptime_secs: uptime,
+                    error: r.and_then(|r| r.error.clone()),
+                    note: r.and_then(|r| r.note.clone()),
+                    needs: s.needs.clone(),
+                    groups: cfg.groups.iter().filter(|(_, m)| m.contains(&s.name)).map(|(g, _)| g.clone()).collect(),
+                    keep_alive: s.keep_alive,
+                    source: s.source.display().to_string(),
+                }
+            })
+            .collect();
+        Snapshot { config_path: cfg.path.display().to_string(), services, groups: cfg.groups.clone() }
+    }
+
+    /// Re-read the config file. Running processes whose service was removed, or whose
+    /// type changed, are stopped.
+    pub async fn reload(self: &Arc<Self>) -> Result<Vec<String>> {
+        let old = self.config();
+        let new = if old.path.exists() { Config::load(&old.path)? } else { Config::empty(&old.path) };
+        let mut notes = Vec::new();
+        let affected: Vec<(&String, &Service, &str)> = old
+            .services
+            .iter()
+            .filter_map(|(name, svc)| match new.services.get(name) {
+                None => Some((name, svc, "removed from config")),
+                Some(n) if n.kind != svc.kind => Some((name, svc, "its type changed")),
+                Some(_) => None,
+            })
+            .collect();
+        // Hold the start locks of affected services until the new config is in place:
+        // a start already under way finishes (and is stopped below), and none can begin
+        // from the old definition in between. Starts read the config under this lock.
+        let locks: Vec<_> = affected.iter().map(|(name, _, _)| self.start_lock(name)).collect();
+        let mut guards = Vec::new();
+        for l in &locks {
+            guards.push(l.lock().await);
+        }
+        for (name, svc, why) in &affected {
+            if svc.kind == Kind::Process && matches!(self.state_of(name), State::Running | State::Starting) {
+                self.stop_one(&old, name).await;
+                notes.push(format!("stopped {name}: {why}"));
+            }
+            // Keep the entry while a process is still alive, so shutdown can still find it.
+            let mut rt = self.rt.lock().unwrap();
+            if rt.get(*name).is_some_and(|r| r.pid.is_none()) {
+                rt.remove(*name);
+            }
+        }
+        *self.cfg.write().unwrap() = Arc::new(new);
+        drop(guards);
+        Ok(notes)
+    }
+
+    /// Stop every process this core started. Docker containers are left as they are.
+    pub async fn shutdown(self: &Arc<Self>) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        // In-flight starts see the flag within one readiness step and back out, so no
+        // process gets spawned after the sweep below. Bounded: `compose up` cannot be cut short.
+        let locks: Vec<_> = self.starts.lock().unwrap().values().cloned().collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        for l in locks {
+            let _ = tokio::time::timeout_at(deadline, l.lock()).await;
+        }
+        let cfg = self.config();
+        let default_grace = Duration::from_secs(DEFAULT_STOP_TIMEOUT);
+        // Only processes carry a pid, whatever the config says now.
+        let targets: Vec<(u32, Duration)> = self
+            .rt
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(name, r)| {
+                let grace = cfg.services.get(name).map_or(default_grace, |s| s.stop_timeout);
+                r.pid.map(|pid| (pid, grace))
+            })
+            .collect();
+        let mut set = JoinSet::new();
+        for (pid, grace) in targets {
+            set.spawn(proc::terminate_group(pid, grace));
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    // ---- start -------------------------------------------------------------
+
+    async fn start_one(self: &Arc<Self>, name: &str) -> OpResult {
+        let stops_before = self.with_rt(name, |r| r.stop_seq);
+        let lock = self.start_lock(name);
+        let _guard = lock.lock().await;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return OpResult::failed(name, "PortKeep is shutting down", vec![]);
+        }
+        // Read the definition under the lock, so a reload that happened meanwhile counts.
+        let cfg = self.config();
+        let Some(svc) = cfg.services.get(name) else {
+            return OpResult::failed(name, "not in config", vec![]);
+        };
+
+        // Let a stop in progress finish before starting again.
+        let wait_until = Instant::now() + svc.stop_timeout + Duration::from_secs(5);
+        while self.state_of(name) == State::Stopping && Instant::now() < wait_until {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if self.with_rt(name, |r| r.stop_seq) != stops_before {
+            return OpResult::failed(name, "stopped before it was ready", vec![]);
+        }
+        if svc.kind != Kind::Process {
+            let epoch = self.with_rt(name, |r| r.op_epoch);
+            let st = Self::container_state(svc).await;
+            self.apply_container_state(svc, st, epoch, false);
+        }
+        if self.state_of(name) == State::Running {
+            return OpResult::ok(svc, " (already running)");
+        }
+
+        // A stop that arrives from here on cancels this start.
+        self.with_rt(name, |r| {
+            r.stop_requested = false;
+            r.op_epoch += 1;
+        });
+        let res = match svc.kind {
+            Kind::Process => self.start_process(svc).await,
+            Kind::Docker | Kind::Compose => self.start_container(svc).await,
+        };
+        match res {
+            Ok(()) => OpResult::ok(svc, ""),
+            Err(e) => {
+                let reason = e.to_string();
+                let tail = self.tail(svc, 10, None).await;
+                let stopped_by_user = self.with_rt(name, |r| {
+                    if r.stop_requested {
+                        r.state = State::Stopped;
+                    } else {
+                        r.state = State::Failed;
+                        r.error = Some(reason.clone());
+                    }
+                    r.pid = None;
+                    r.logs.push(&format!("── failed: {reason} ──"));
+                    r.stop_requested
+                });
+                let reason = if stopped_by_user { "stopped before it was ready".into() } else { reason };
+                OpResult::failed(name, &reason, tail)
+            }
+        }
+    }
+
+    async fn start_process(self: &Arc<Self>, svc: &Service) -> Result<()> {
+        if !svc.dir.is_dir() {
+            bail!("directory not found: {}", svc.dir.display());
+        }
+        if let Some(p) = svc.port {
+            if health::port_open(p).await {
+                bail!("port {p} is already in use by another program");
+            }
+        }
+        let (mut child, outputs) = proc::spawn(svc).map_err(|e| anyhow!("could not launch: {e}"))?;
+        let pid = child.id().ok_or_else(|| anyhow!("process exited immediately"))?;
+        let (tx, rx) = watch::channel(false);
+        let name = svc.name.clone();
+        let cmd = svc.cmd.clone().unwrap_or_default();
+        let (generation, seq) = self.with_rt(&name, |r| {
+            r.generation += 1;
+            r.state = State::Starting;
+            r.pid = Some(pid);
+            r.started_at = Some(SystemTime::now());
+            r.error = None;
+            r.note = None;
+            r.exited = Some(rx.clone());
+            r.logs.push(&format!("── start: {cmd} (pid {pid}) ──"));
+            (r.generation, r.logs.next_seq())
+        });
+        for out in outputs {
+            self.pipe_logs(&name, out);
+        }
+        let core = self.clone();
+        let watch_name = name.clone();
+        tokio::spawn(async move {
+            let status = child.wait().await;
+            core.on_exit(&watch_name, generation, pid, &status);
+            let _ = tx.send(true);
+        });
+
+        match self.wait_ready(svc, Some(rx), seq, unix_now()).await {
+            Ok(()) => {
+                self.with_rt(&name, |r| {
+                    if r.generation == generation && r.state == State::Starting {
+                        r.state = State::Running;
+                    }
+                });
+                Ok(())
+            }
+            Err(e) => {
+                if proc::group_alive(pid) {
+                    self.with_rt(&name, |r| {
+                        if r.generation == generation {
+                            r.state = State::Stopping;
+                        }
+                    });
+                    proc::terminate_group(pid, svc.stop_timeout).await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn on_exit(&self, name: &str, generation: u64, pid: u32, status: &std::io::Result<std::process::ExitStatus>) {
+        let (success, desc) = describe_exit(status);
+        let unexpected = self.with_rt(name, |r| {
+            if r.generation != generation {
+                return false;
+            }
+            r.pid = None;
+            if r.state == State::Stopping || r.stop_requested {
+                r.state = State::Stopped;
+                r.logs.push("── stopped ──");
+                return false;
+            }
+            r.logs.push(&format!("── {desc} ──"));
+            if success && r.state == State::Running {
+                r.state = State::Stopped;
+                r.note = Some(desc.clone());
+            } else {
+                r.state = State::Failed;
+                r.error = Some(desc.clone());
+            }
+            true
+        });
+        // The leader died on its own: clean up anything it left in its group.
+        if unexpected && proc::group_alive(pid) {
+            tokio::spawn(proc::terminate_group(pid, Duration::from_secs(5)));
+        }
+    }
+
+    fn pipe_logs(self: &Arc<Self>, name: &str, mut reader: Box<dyn AsyncRead + Unpin + Send>) {
+        let core = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 8192];
+            let mut pending: Vec<u8> = Vec::new();
+            let mut after_cr = false;
+            loop {
+                let n = match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let mut lines = Vec::new();
+                for &b in &chunk[..n] {
+                    match b {
+                        b'\n' => {
+                            lines.push(String::from_utf8_lossy(&pending).into_owned());
+                            pending.clear();
+                            after_cr = false;
+                        }
+                        // A bare \r redraws the line (progress bars): keep only the last frame.
+                        b'\r' => after_cr = true,
+                        _ => {
+                            if after_cr {
+                                pending.clear();
+                                after_cr = false;
+                            }
+                            if pending.len() < MAX_PENDING_LINE {
+                                pending.push(b);
+                            }
+                        }
+                    }
+                }
+                if !lines.is_empty() {
+                    core.with_rt(&name, |r| lines.iter().for_each(|l| r.logs.push(l)));
+                }
+            }
+            if !pending.is_empty() {
+                core.log(&name, &String::from_utf8_lossy(&pending));
+            }
+        });
+    }
+
+    async fn start_container(self: &Arc<Self>, svc: &Service) -> Result<()> {
+        let since = unix_now();
+        self.with_rt(&svc.name, |r| {
+            r.generation += 1;
+            r.state = State::Starting;
+            r.started_at = Some(SystemTime::now());
+            r.error = None;
+            r.note = None;
+        });
+        docker::start(svc).await.map_err(|e| anyhow!(e))?;
+        match self.wait_ready(svc, None, 0, since).await {
+            Ok(()) => {
+                self.with_rt(&svc.name, |r| {
+                    if r.state == State::Starting {
+                        r.state = State::Running;
+                    }
+                });
+                Ok(())
+            }
+            Err(e) => {
+                let _ = docker::stop(svc).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn container_state(svc: &Service) -> Result<Option<docker::CState>, String> {
+        match svc.kind {
+            Kind::Docker => docker::inspect(svc.container.as_deref().unwrap_or_default()).await,
+            Kind::Compose => {
+                let file = svc.compose_file.as_deref().unwrap_or(std::path::Path::new(""));
+                let mut all = docker::compose_ps(file).await?;
+                Ok(all.remove(svc.compose_service.as_deref().unwrap_or_default()))
+            }
+            Kind::Process => Ok(None),
+        }
+    }
+
+    async fn wait_ready(
+        &self,
+        svc: &Service,
+        exited: Option<watch::Receiver<bool>>,
+        log_seq: u64,
+        since_unix: u64,
+    ) -> Result<()> {
+        let ready = &svc.ready;
+        let explicit = ready.port.is_some() || ready.http.is_some() || ready.log.is_some();
+        let port = ready.port.or(if explicit { None } else { svc.port });
+        let log_re = ready.log.as_deref().map(Regex::new).transpose()?;
+        // With nothing to probe, a process counts as ready once it has stayed up briefly.
+        let min_alive = if port.is_none() && ready.http.is_none() && log_re.is_none() && svc.kind == Kind::Process {
+            Duration::from_secs(1)
+        } else {
+            Duration::ZERO
+        };
+        let timeout = svc.ready_timeout();
+        let begin = Instant::now();
+        let step = if svc.kind == Kind::Process { Duration::from_millis(250) } else { Duration::from_millis(1000) };
+
+        let mut last_health: Option<String> = None;
+        loop {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                bail!("PortKeep is shutting down");
+            }
+            if self.with_rt(&svc.name, |r| r.stop_requested) {
+                bail!("stopped before it was ready");
+            }
+            if let Some(rx) = &exited {
+                if *rx.borrow() {
+                    let why = self.with_rt(&svc.name, |r| r.error.clone()).unwrap_or_else(|| "exited".into());
+                    bail!("{why} during startup");
+                }
+            }
+            let mut healthy = true;
+            if svc.kind != Kind::Process {
+                match Self::container_state(svc).await {
+                    Ok(Some(st)) if !st.running => bail!("container exited with code {} during startup", st.exit_code),
+                    Ok(Some(st)) if st.health.as_deref() == Some("unhealthy") => bail!("container health check failed"),
+                    Ok(Some(st)) => {
+                        // An image HEALTHCHECK, when there is one, must pass too.
+                        healthy = st.health.as_deref().is_none_or(|h| h == "healthy");
+                        last_health = st.health;
+                    }
+                    Ok(None) => bail!("container not found"),
+                    Err(e) => bail!(e),
+                }
+            }
+            let mut ok = healthy && begin.elapsed() >= min_alive;
+            if ok {
+                if let Some(p) = port {
+                    ok = if svc.kind == Kind::Process { health::port_open(p).await } else { health::port_serving(p).await };
+                }
+            }
+            if ok {
+                if let Some(url) = &ready.http {
+                    ok = health::http_ok(url).await;
+                }
+            }
+            if ok {
+                if let Some(re) = &log_re {
+                    ok = match svc.kind {
+                        Kind::Process => self.with_rt(&svc.name, |r| r.logs.any_since(log_seq, re)),
+                        _ => docker::logs(svc, 2000, Some(since_unix))
+                            .await
+                            .is_ok_and(|t| t.lines().any(|l| re.is_match(&logs::strip_ansi(l)))),
+                    };
+                }
+            }
+            if ok {
+                return Ok(());
+            }
+            if begin.elapsed() >= timeout {
+                let mut what = Vec::new();
+                if let Some(p) = port {
+                    what.push(format!("port {p}"));
+                }
+                if let Some(u) = &ready.http {
+                    what.push(u.clone());
+                }
+                if let Some(l) = &ready.log {
+                    what.push(format!("log /{l}/"));
+                }
+                if last_health.as_deref().is_some_and(|h| h != "healthy") {
+                    what.push("container health check".into());
+                }
+                let what = if what.is_empty() { String::new() } else { format!(" (waiting for {})", what.join(", ")) };
+                bail!("not ready after {}s{what}", timeout.as_secs());
+            }
+            tokio::time::sleep(step).await;
+        }
+    }
+
+    // ---- stop --------------------------------------------------------------
+
+    async fn stop_one(self: &Arc<Self>, cfg: &Config, name: &str) -> OpResult {
+        let Some(svc) = cfg.services.get(name) else {
+            return OpResult::failed(name, "not in config", vec![]);
+        };
+        let res = match svc.kind {
+            Kind::Process => self.stop_process(svc).await,
+            Kind::Docker | Kind::Compose => self.stop_container(svc).await,
+        };
+        match res {
+            Ok(was_running) => {
+                let mut line = format!("ok {name}");
+                if !was_running {
+                    line.push_str(" (was not running)");
+                }
+                let still: Vec<String> = cfg
+                    .dependents_of(name)
+                    .into_iter()
+                    .filter(|d| matches!(self.state_of(d), State::Running | State::Starting))
+                    .collect();
+                if !still.is_empty() {
+                    line.push_str(&format!(" (still running and needs it: {})", still.join(", ")));
+                }
+                OpResult { name: name.into(), ok: true, line, log_tail: vec![] }
+            }
+            Err(e) => OpResult::failed(name, &e.to_string(), vec![]),
+        }
+    }
+
+    /// Returns whether there was something to stop.
+    async fn stop_process(&self, svc: &Service) -> Result<bool> {
+        let target = self.with_rt(&svc.name, |r| {
+            r.stop_requested = true;
+            r.stop_seq += 1;
+            r.op_epoch += 1;
+            // Any live pid gets stopped, including a Failed service whose group survived.
+            match r.pid {
+                Some(pid) => {
+                    r.state = State::Stopping;
+                    r.logs.push("── stopping ──");
+                    Some((pid, r.exited.clone()))
+                }
+                _ => {
+                    // Clear a failure once acknowledged by a stop.
+                    r.state = State::Stopped;
+                    r.error = None;
+                    None
+                }
+            }
+        });
+        let Some((pid, exited)) = target else { return Ok(false) };
+        proc::terminate_group(pid, svc.stop_timeout).await;
+        if let Some(mut rx) = exited {
+            let _ = tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|v| *v)).await;
+        }
+        let survived = proc::group_alive(pid);
+        self.with_rt(&svc.name, |r| {
+            r.op_epoch += 1;
+            if !survived {
+                r.port_open = false;
+            }
+            if r.state == State::Stopping {
+                r.state = if survived { State::Failed } else { State::Stopped };
+                if survived {
+                    r.error = Some(format!("process group {pid} did not exit"));
+                } else {
+                    r.pid = None;
+                }
+            }
+        });
+        if survived {
+            bail!("process group {pid} did not exit");
+        }
+        Ok(true)
+    }
+
+    async fn stop_container(&self, svc: &Service) -> Result<bool> {
+        // A start in progress may not have a running container yet; stop it anyway,
+        // and the start sees `stop_requested` and backs out.
+        let starting = self.state_of(&svc.name) == State::Starting;
+        let running = match Self::container_state(svc).await {
+            Ok(st) => starting || st.is_some_and(|s| s.running),
+            Err(e) => bail!(e),
+        };
+        self.with_rt(&svc.name, |r| {
+            r.stop_requested = true;
+            r.stop_seq += 1;
+            r.op_epoch += 1;
+            if running {
+                r.state = State::Stopping;
+            }
+        });
+        if running {
+            if let Err(e) = docker::stop(svc).await {
+                if !starting {
+                    self.with_rt(&svc.name, |r| r.state = State::Running);
+                    bail!(e);
+                }
+            }
+        }
+        self.with_rt(&svc.name, |r| {
+            r.op_epoch += 1;
+            r.state = State::Stopped;
+            r.error = None;
+            r.started_at = None;
+            r.port_open = false;
+        });
+        Ok(running)
+    }
+
+    // ---- logs and status polling ---------------------------------------------
+
+    async fn tail(&self, svc: &Service, n: usize, re: Option<&Regex>) -> Vec<String> {
+        match svc.kind {
+            Kind::Process => self.with_rt(&svc.name, |r| r.logs.tail(n, re)),
+            Kind::Docker | Kind::Compose => {
+                let fetch = if re.is_some() { 5000 } else { n };
+                match docker::logs(svc, fetch, None).await {
+                    Ok(text) => logs::tail_text(&text, n, re),
+                    Err(e) => vec![format!("(could not read docker logs: {e})")],
+                }
+            }
+        }
+    }
+
+    pub fn spawn_monitor(self: &Arc<Self>) {
+        let core = self.clone();
+        tokio::spawn(async move {
+            loop {
+                core.poll().await;
+                tokio::time::sleep(POLL_EVERY).await;
+            }
+        });
+    }
+
+    async fn poll(self: &Arc<Self>) {
+        let cfg = self.config();
+        let mut set = JoinSet::new();
+        for svc in cfg.services.values() {
+            if let Some(p) = svc.port {
+                let name = svc.name.clone();
+                let container = svc.kind != Kind::Process;
+                let epoch = self.with_rt(&name, |r| r.op_epoch);
+                set.spawn(async move {
+                    let open = if container { health::port_serving(p).await } else { health::port_open(p).await };
+                    (name, open, epoch)
+                });
+            }
+        }
+        let mut compose_files = BTreeMap::new();
+        for svc in cfg.services.values() {
+            match svc.kind {
+                Kind::Docker => self.refresh_container(svc).await,
+                Kind::Compose => {
+                    if let Some(f) = &svc.compose_file {
+                        compose_files.entry(f.clone()).or_insert_with(Vec::new).push(svc);
+                    }
+                }
+                Kind::Process => {}
+            }
+        }
+        for (file, svcs) in compose_files {
+            let epochs: Vec<u64> = svcs.iter().map(|s| self.with_rt(&s.name, |r| r.op_epoch)).collect();
+            let states = docker::compose_ps(&file).await;
+            for (svc, epoch) in svcs.into_iter().zip(epochs) {
+                let st = states.as_ref().map(|m| m.get(svc.compose_service.as_deref().unwrap_or_default()).cloned());
+                self.apply_container_state(svc, st.map_err(Clone::clone), epoch, true);
+            }
+        }
+        while let Some(Ok((name, open, epoch))) = set.join_next().await {
+            self.with_rt(&name, |r| {
+                if r.op_epoch == epoch {
+                    r.port_open = open;
+                }
+            });
+        }
+    }
+
+    async fn refresh_container(&self, svc: &Service) {
+        let epoch = self.with_rt(&svc.name, |r| r.op_epoch);
+        let st = Self::container_state(svc).await;
+        self.apply_container_state(svc, st, epoch, true);
+    }
+
+    /// Apply a sampled container state. Skipped while a start holds the service's
+    /// lock (`from_poll`), or when an operation changed the state since `epoch`.
+    fn apply_container_state(&self, svc: &Service, st: Result<Option<docker::CState>, String>, epoch: u64, from_poll: bool) {
+        if from_poll && self.start_lock(&svc.name).try_lock().is_err() {
+            return;
+        }
+        self.with_rt(&svc.name, |r| {
+            if r.op_epoch != epoch || matches!(r.state, State::Starting | State::Stopping) {
+                return;
+            }
+            match st {
+                Err(e) => {
+                    r.note = Some(e);
+                    if r.state == State::Running {
+                        r.state = State::Stopped;
+                    }
+                }
+                Ok(None) => {
+                    r.note = (svc.kind == Kind::Docker).then(|| "container not found".into());
+                    if r.state == State::Running {
+                        r.state = State::Stopped;
+                    }
+                }
+                Ok(Some(c)) if c.running => {
+                    r.note = match c.health.as_deref() {
+                        Some("unhealthy") => Some("health check failing".into()),
+                        Some("starting") => Some("health check starting".into()),
+                        _ => None,
+                    };
+                    if r.state != State::Running {
+                        r.state = State::Running;
+                        r.error = None;
+                        r.stop_requested = false;
+                        r.started_at.get_or_insert_with(SystemTime::now);
+                    }
+                }
+                Ok(Some(c)) => {
+                    r.note = None;
+                    if r.state == State::Running {
+                        if r.stop_requested || c.exit_code == 0 {
+                            r.state = State::Stopped;
+                        } else {
+                            r.state = State::Failed;
+                            r.error = Some(format!("container exited with code {}", c.exit_code));
+                        }
+                        r.started_at = None;
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn core(toml: &str) -> Arc<Core> {
+        let dir = std::env::temp_dir();
+        Core::new(Config::parse_str(toml, &dir).unwrap())
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn pids_matching(marker: &str) -> Vec<String> {
+        let out = std::process::Command::new("pgrep").args(["-f", marker]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
+    }
+
+    #[tokio::test]
+    async fn stop_kills_the_whole_process_tree() {
+        // A shell that spawns two background children which would be orphaned by a plain kill.
+        let marker = format!("pk-tree-{}", std::process::id());
+        let c = core(&format!(
+            "[services.tree]\ncmd = \"sh -c 'sleep 300; echo {marker}' & sh -c 'sleep 301; echo {marker}' & wait\"\n"
+        ));
+        let r = c.start("tree").await.unwrap();
+        assert!(r[0].ok, "{:?}", r);
+        // Two children plus the parent shell, whose command line also holds the marker.
+        assert!(pids_matching(&marker).len() >= 2, "children should be running");
+        let r = c.stop("tree").await.unwrap();
+        assert!(r[0].ok, "{:?}", r);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(pids_matching(&marker).is_empty(), "children survived the stop");
+        assert_eq!(c.state_of("tree"), State::Stopped);
+    }
+
+    #[tokio::test]
+    async fn start_waits_for_port_and_respects_dependencies() {
+        let (p1, p2) = (free_port(), free_port());
+        let c = core(&format!(
+            r#"
+            [services.db]
+            cmd = "exec python3 -m http.server {p1} --bind 127.0.0.1"
+            port = {p1}
+            [services.api]
+            cmd = "exec python3 -m http.server {p2} --bind 127.0.0.1"
+            port = {p2}
+            needs = ["db"]
+            ready = {{ http = "http://127.0.0.1:{p2}/", timeout = 20 }}
+            [groups]
+            all = ["api", "db"]
+        "#
+        ));
+        let r = c.start("api").await.unwrap();
+        let lines: Vec<&str> = r.iter().map(|x| x.line.as_str()).collect();
+        assert_eq!(lines, [format!("ok db :{p1}"), format!("ok api :{p2}")]);
+        assert!(health::port_open(p2).await);
+
+        let r = c.start("all").await.unwrap();
+        assert!(r.iter().all(|x| x.line.contains("already running")), "{:?}", r);
+
+        let r = c.stop("all").await.unwrap();
+        let names: Vec<&str> = r.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["api", "db"]);
+        assert!(!health::port_open(p1).await && !health::port_open(p2).await);
+    }
+
+    #[tokio::test]
+    async fn crash_during_startup_reports_log_tail() {
+        let c = core("[services.bad]\ncmd = \"echo booting; echo 'Error: missing DATABASE_URL' >&2; exit 3\"\nport = 1\n");
+        let r = c.start("bad").await.unwrap();
+        assert!(!r[0].ok);
+        assert!(r[0].line.contains("exited with code 3"), "{}", r[0].line);
+        let boot = r[0].log_tail.iter().position(|l| l == "booting");
+        let err = r[0].log_tail.iter().position(|l| l == "Error: missing DATABASE_URL");
+        assert!(boot.is_some() && err.is_some() && boot < err, "stdout/stderr order lost: {:?}", r[0].log_tail);
+        assert_eq!(c.state_of("bad"), State::Failed);
+    }
+
+    #[tokio::test]
+    async fn readiness_timeout_kills_the_process() {
+        let marker = format!("pk-slow-{}", std::process::id());
+        let port = free_port();
+        let c = core(&format!(
+            "[services.slow]\ncmd = \"sh -c 'sleep 302; echo {marker}'\"\nport = {port}\nready = {{ timeout = 1 }}\nstop_timeout = 1\n"
+        ));
+        let r = c.start("slow").await.unwrap();
+        assert!(!r[0].ok);
+        assert!(r[0].line.contains("not ready after 1s"), "{}", r[0].line);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(pids_matching(&marker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn log_readiness_and_grep() {
+        let c = core("[services.chatty]\ncmd = \"echo warming; sleep 0.3; echo '\\u001b[32mREADY\\u001b[0m on 4000'; sleep 30\"\nready = { log = \"READY on\", timeout = 10 }\nstop_timeout = 1\n");
+        let r = c.start("chatty").await.unwrap();
+        assert!(r[0].ok, "{:?}", r);
+        let lines = c.logs("chatty", 5, Some("^ready on")).await.unwrap();
+        assert_eq!(lines, ["READY on 4000"]);
+        c.stop("chatty").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_during_start_cancels_it() {
+        let marker = format!("pk-cancel-{}", std::process::id());
+        let c = core(&format!(
+            "[services.slow]\ncmd = \"sh -c 'sleep 304; echo {marker}'\"\nport = {}\nready = {{ timeout = 30 }}\nstop_timeout = 1\n",
+            free_port()
+        ));
+        let c2 = c.clone();
+        let start = tokio::spawn(async move { c2.start("slow").await.unwrap() });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(c.state_of("slow"), State::Starting);
+        let r = c.stop("slow").await.unwrap();
+        assert!(r[0].ok, "{:?}", r);
+        let r = start.await.unwrap();
+        assert!(r[0].line.contains("stopped before it was ready"), "{}", r[0].line);
+        assert_eq!(c.state_of("slow"), State::Stopped);
+        assert!(pids_matching(&marker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn failure_after_an_earlier_stop_is_still_a_failure() {
+        let port = free_port();
+        let c = core(&format!("[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\n"));
+        assert!(c.start("web").await.unwrap()[0].ok);
+        assert!(c.stop("web").await.unwrap()[0].ok);
+        let _taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let r = c.start("web").await.unwrap();
+        assert!(r[0].line.contains("already in use"), "{}", r[0].line);
+        assert_eq!(c.state_of("web"), State::Failed);
+    }
+
+    #[tokio::test]
+    async fn stop_also_kills_children_that_left_the_group() {
+        // A child that calls setsid() escapes killpg; the descendant sweep must catch it.
+        let marker = format!("pk-setsid-{}", std::process::id());
+        let c = core(&format!(
+            "[services.esc]\ncmd = \"python3 -c \\\"import subprocess,time; subprocess.Popen(['sh','-c','sleep 305; echo {marker}'], start_new_session=True); time.sleep(60)\\\"\"\nstop_timeout = 1\n"
+        ));
+        assert!(c.start("esc").await.unwrap()[0].ok);
+        assert!(!pids_matching(&marker).is_empty(), "escaped child should be running");
+        assert!(c.stop("esc").await.unwrap()[0].ok);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(pids_matching(&marker).is_empty(), "escaped child survived the stop");
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_processes_and_blocks_new_starts() {
+        let marker = format!("pk-shutdown-{}", std::process::id());
+        let c = core(&format!("[services.a]\ncmd = \"sh -c 'sleep 306; echo {marker}'\"\nstop_timeout = 1\n"));
+        assert!(c.start("a").await.unwrap()[0].ok);
+        c.shutdown().await;
+        assert!(pids_matching(&marker).is_empty());
+        let r = c.start("a").await.unwrap();
+        assert!(r[0].line.contains("shutting down"), "{}", r[0].line);
+    }
+
+    #[tokio::test]
+    async fn reload_stops_removed_services_and_clears_port() {
+        let port = free_port();
+        let dir = std::env::temp_dir().join(format!("pk-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, format!("[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\n")).unwrap();
+        let c = Core::new(Config::load(&path).unwrap());
+        assert!(c.start("web").await.unwrap()[0].ok);
+        c.with_rt("web", |r| r.port_open = true);
+        assert!(c.stop("web").await.unwrap()[0].ok);
+        assert!(!c.snapshot().services[0].port_open, "port_open should clear on stop");
+        assert!(c.start("web").await.unwrap()[0].ok);
+        std::fs::write(&path, "[services.other]\ncmd = \"true\"\n").unwrap();
+        let notes = c.reload().await.unwrap();
+        assert_eq!(notes, ["stopped web: removed from config"]);
+        assert!(!health::port_open(port).await);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn port_conflict_is_reported() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let c = core(&format!("[services.web]\ncmd = \"sleep 5\"\nport = {port}\n"));
+        let r = c.start("web").await.unwrap();
+        assert!(r[0].line.contains("already in use"), "{}", r[0].line);
+    }
+
+    #[tokio::test]
+    async fn missing_dir_is_reported() {
+        let c = core("[services.x]\ncmd = \"true\"\ndir = \"/definitely/not/here\"\n");
+        let r = c.start("x").await.unwrap();
+        assert!(r[0].line.contains("directory not found"));
+    }
+}

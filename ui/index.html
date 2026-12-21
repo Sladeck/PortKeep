@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PortKeep</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #5f6b7a; --line: #e2e6eb;
+    --accent: #2f6fde; --ok: #1f9d55; --warn: #c27c0e; --bad: #d1343b; --idle: #8a94a3;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111418; --panel: #191d23; --text: #e6e9ee; --muted: #9aa4b2; --line: #2a3039;
+            --accent: #5b92f0; --ok: #3fbf74; --warn: #e0a33a; --bad: #ef5b61; --idle: #6f7a89; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 17px; margin: 0; letter-spacing: -0.01em; }
+  header .path { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  main { padding: 20px 24px 40px; max-width: 1200px; margin: 0 auto; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 22px 0 10px; font-weight: 600; }
+  button { font: inherit; font-size: 13px; padding: 5px 11px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; min-height: 30px; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .groups { display: flex; flex-wrap: wrap; gap: 10px; }
+  .group { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; align-items: center; gap: 12px; }
+  .group .name { font-weight: 600; }
+  .group .count { color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  tr.selected td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  td.actions { white-space: nowrap; text-align: right; }
+  td.actions button { margin-left: 4px; }
+  .svc { font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); margin-left: 6px; font-weight: 500; }
+  .state { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); flex: none; }
+  .running .dot { background: var(--ok); }
+  .starting .dot, .stopping .dot { background: var(--warn); animation: pulse 1s infinite; }
+  .failed .dot { background: var(--bad); }
+  .failed { color: var(--bad); }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+  @media (prefers-reduced-motion: reduce) { .dot { animation: none !important; } }
+  .msg { font-size: 12px; margin-top: 3px; }
+  .msg.err { color: var(--bad); }
+  .msg.note { color: var(--warn); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 24px; }
+  .empty pre { background: var(--bg); padding: 12px; border-radius: 6px; overflow: auto; font-family: var(--mono); font-size: 12.5px; }
+  #logs { margin-top: 22px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; display: none; }
+  #logs.open { display: block; }
+  #logs .bar { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  #logs .bar .title { font-weight: 600; flex: 1; }
+  #logs input, #logs select { font: inherit; font-size: 13px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); min-height: 30px; }
+  #logs pre { margin: 0; padding: 12px; height: 360px; overflow: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+  #toasts { position: fixed; right: 20px; bottom: 20px; display: flex; flex-direction: column; gap: 8px; max-width: 460px; z-index: 10; }
+  .toast { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--ok); border-radius: 8px; padding: 10px 12px; box-shadow: 0 6px 20px rgba(0,0,0,0.12); font-size: 13px; }
+  .toast.bad { border-left-color: var(--bad); }
+  .toast pre { margin: 6px 0 0; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--muted); max-height: 180px; overflow: auto; }
+  .toast .x { float: right; border: none; background: none; min-height: 0; padding: 0 0 0 8px; color: var(--muted); }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<header>
+  <h1>PortKeep</h1>
+  <span class="path" id="cfgpath"></span>
+  <button id="reload" title="Re-read the config file">Reload config</button>
+</header>
+<main>
+  <div id="groups-wrap" hidden>
+    <h2>Groups</h2>
+    <div class="groups" id="groups"></div>
+  </div>
+  <h2>Services</h2>
+  <div id="services"></div>
+  <section id="logs" aria-label="Logs">
+    <div class="bar">
+      <span class="title" id="logtitle">Logs</span>
+      <label class="sr" for="grep">Filter</label>
+      <input id="grep" type="search" placeholder="Filter (regex)" autocomplete="off">
+      <label class="sr" for="lines">Lines</label>
+      <select id="lines"><option>100</option><option selected>300</option><option>1000</option><option>5000</option></select>
+      <button id="follow" aria-pressed="true">Following</button>
+      <button id="closelogs" aria-label="Close logs">Close</button>
+    </div>
+    <pre id="logtext"></pre>
+  </section>
+</main>
+<div id="toasts" aria-live="polite"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const busy = new Set();
+let snap = null, logName = null, follow = true;
+
+async function api(method, path) {
+  const res = await fetch(path, { method, headers: method === "GET" ? {} : { "X-PortKeep": "1" } });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok && body.error === undefined) body.error = `HTTP ${res.status}`;
+  return body;
+}
+
+function uptime(s) {
+  if (s == null) return "";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d`;
+}
+
+function toast(ok, text, detail) {
+  const t = document.createElement("div");
+  t.className = "toast" + (ok ? "" : " bad");
+  t.innerHTML = `<button class="x" aria-label="Dismiss">×</button>${esc(text)}` + (detail ? `<pre>${esc(detail)}</pre>` : "");
+  t.querySelector(".x").onclick = () => t.remove();
+  $("toasts").appendChild(t);
+  if (ok) setTimeout(() => t.remove(), 4000);
+}
+
+async function act(action, name) {
+  busy.add(name); render();
+  try {
+    const r = await api("POST", `/api/${action}/${encodeURIComponent(name)}`);
+    if (r.error) toast(false, r.error);
+    else {
+      const failed = r.results.find((x) => !x.ok);
+      const text = r.results.map((x) => x.line).join("\n");
+      toast(!failed, text, failed && failed.log_tail ? failed.log_tail.join("\n") : "");
+    }
+  } catch (e) { toast(false, `${action} ${name}: ${e.message}`); }
+  busy.delete(name);
+  await refresh();
+  // The clicked button may have been disabled or replaced (Start becomes Stop): keep focus in the row.
+  if (!document.activeElement || document.activeElement === document.body) {
+    document.querySelector(`[data-name="${CSS.escape(name)}"]:not([disabled])`)?.focus();
+  }
+}
+
+function stateCell(s) {
+  const label = { running: "Running", starting: "Starting", stopping: "Stopping", stopped: "Stopped", failed: "Failed" }[s.state];
+  return `<span class="state ${s.state}"><span class="dot"></span>${label}</span>`;
+}
+
+function portCell(s) {
+  if (s.port == null) return `<span class="sub">-</span>`;
+  const url = `http://localhost:${s.port}`;
+  if (s.state === "running" && s.port_open && s.kind === "process") return `<a class="mono" href="${url}" target="_blank" rel="noopener">:${s.port}</a>`;
+  if (s.state === "running") return `<span class="mono">:${s.port}</span>${s.port_open ? "" : ` <span class="sub">not answering</span>`}`;
+  if (s.port_open && (s.state === "stopped" || s.state === "failed")) return `<span class="mono">:${s.port}</span> <span class="msg note">in use by another program</span>`;
+  return `<span class="mono sub">:${s.port}</span>`;
+}
+
+// Rebuilding the table would drop keyboard focus; remember which control had it.
+function focusKey() {
+  const a = document.activeElement;
+  if (!a || !a.dataset) return null;
+  if (a.dataset.act) return `[data-act="${a.dataset.act}"][data-name="${CSS.escape(a.dataset.name)}"]`;
+  if (a.dataset.logs) return `[data-logs="${CSS.escape(a.dataset.logs)}"]`;
+  return null;
+}
+
+function render() {
+  const key = focusKey();
+  draw();
+  if (key) document.querySelector(key)?.focus();
+}
+
+function draw() {
+  if (!snap) return;
+  $("cfgpath").textContent = snap.config_path;
+  const byName = Object.fromEntries(snap.services.map((s) => [s.name, s]));
+
+  const groups = Object.entries(snap.groups);
+  $("groups-wrap").hidden = groups.length === 0;
+  $("groups").innerHTML = groups.map(([g, members]) => {
+    const up = members.filter((m) => byName[m]?.state === "running").length;
+    const b = busy.has(g) ? "disabled" : "";
+    return `<div class="group"><div><div class="name">${esc(g)}</div><div class="count">${up}/${members.length} running</div></div>
+      <button class="primary" data-act="start" data-name="${esc(g)}" ${b}>Start</button>
+      <button data-act="stop" data-name="${esc(g)}" ${b}>Stop</button></div>`;
+  }).join("");
+
+  if (snap.services.length === 0) {
+    $("services").innerHTML = `<div class="empty"><strong>No services yet.</strong>
+      <p>Add services to <span class="mono">${esc(snap.config_path)}</span>, then press Reload config.</p>
+      <pre>[services.web]
+dir = "~/code/my-app"
+cmd = "npm run dev"
+port = 3000</pre></div>`;
+    return;
+  }
+
+  const rows = snap.services.map((s) => {
+    const b = busy.has(s.name) || s.state === "stopping";
+    const running = s.state === "running" || s.state === "starting";
+    const msg = s.error ? `<div class="msg err">${esc(s.error)}</div>` : s.note ? `<div class="msg note">${esc(s.note)}</div>` : "";
+    const needs = s.needs.length ? `<div class="sub">needs ${s.needs.map(esc).join(", ")}</div>` : "";
+    return `<tr class="${logName === s.name ? "selected" : ""}">
+      <td>${stateCell(s)}</td>
+      <td><span class="svc">${esc(s.name)}</span>${s.keep_alive ? `<span class="tag">keep alive</span>` : ""}${needs}${msg}</td>
+      <td class="sub">${esc(s.kind)}</td>
+      <td>${portCell(s)}</td>
+      <td class="sub">${uptime(s.uptime_secs)}</td>
+      <td class="actions">
+        ${running ? `<button data-act="restart" data-name="${esc(s.name)}" ${b || s.state === "starting" ? "disabled" : ""}>Restart</button>
+                     <button data-act="stop" data-name="${esc(s.name)}" ${s.state === "stopping" ? "disabled" : ""}>Stop</button>`
+                  : s.state === "failed"
+                  ? `<button class="primary" data-act="start" data-name="${esc(s.name)}" ${b ? "disabled" : ""}>Start</button>
+                     <button data-act="stop" data-name="${esc(s.name)}" ${b ? "disabled" : ""} title="Clear the failure">Clear</button>`
+                  : `<button class="primary" data-act="start" data-name="${esc(s.name)}" ${b ? "disabled" : ""}>Start</button>`}
+        <button data-logs="${esc(s.name)}">Logs</button>
+      </td></tr>`;
+  }).join("");
+  $("services").innerHTML = `<table><thead><tr><th>Status</th><th>Service</th><th>Type</th><th>Port</th><th>Uptime</th><th class="sr">Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+document.addEventListener("click", (e) => {
+  const a = e.target.closest("[data-act]");
+  if (a && !a.disabled) return act(a.dataset.act, a.dataset.name);
+  const l = e.target.closest("[data-logs]");
+  if (l) openLogs(l.dataset.logs);
+});
+
+async function refresh() {
+  try { snap = await api("GET", "/api/status"); render(); }
+  catch { $("cfgpath").textContent = "PortKeep core is not reachable"; }
+}
+
+function openLogs(name) {
+  logName = name;
+  $("logtitle").textContent = `Logs · ${name}`;
+  $("logs").classList.add("open");
+  $("logtext").textContent = "";
+  render();
+  loadLogs();
+  $("logs").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function loadLogs() {
+  if (!logName) return;
+  const q = new URLSearchParams({ lines: $("lines").value });
+  if ($("grep").value) q.set("grep", $("grep").value);
+  const r = await api("GET", `/api/logs/${encodeURIComponent(logName)}?${q}`).catch(() => null);
+  if (!r) return;
+  const pre = $("logtext");
+  const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+  pre.textContent = r.error ? r.error : (r.lines.length ? r.lines.join("\n") : "(no output yet)");
+  if (follow && atBottom) pre.scrollTop = pre.scrollHeight;
+}
+
+$("closelogs").onclick = () => { logName = null; $("logs").classList.remove("open"); render(); };
+$("follow").onclick = () => {
+  follow = !follow;
+  $("follow").textContent = follow ? "Following" : "Paused";
+  $("follow").setAttribute("aria-pressed", String(follow));
+  if (follow) loadLogs();
+};
+$("grep").oninput = () => loadLogs();
+$("lines").onchange = () => loadLogs();
+$("reload").onclick = async () => {
+  const r = await api("POST", "/api/reload");
+  if (r.ok) toast(true, ["Config reloaded", ...r.notes].join("\n"));
+  else toast(false, "Config not reloaded", r.error);
+  refresh();
+};
+
+refresh();
+setInterval(refresh, 1500);
+setInterval(() => { if (follow) loadLogs(); }, 1500);
+</script>
+</body>
+</html>
