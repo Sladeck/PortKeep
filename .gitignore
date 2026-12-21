@@ -1,3 +1,5 @@
 /target
-# Machine-specific SDK workaround, see README
+# Local, machine-specific build settings
 /.cargo/config.toml
+# Written by tauri-build on every build
+/desktop/gen/schemas

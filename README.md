@@ -4,8 +4,8 @@ Start, stop and watch local dev servers of any kind (plain processes, Docker
 containers, Compose services) from one place.
 
 Done: core daemon + local web UI (milestone 1), CLI and MCP server for AI
-agents (milestone 2), session restore (milestone 3), memory budget (milestone 4).
-The native Tauri shell comes next.
+agents (milestone 2), session restore (milestone 3), memory budget (milestone 4),
+desktop app (milestone 5).
 
 ## Run
 
@@ -20,6 +20,55 @@ Config path: `--config`, else `$PORTKEEP_CONFIG`, else `~/.config/portkeep/confi
 
 The demo's Docker service needs the container once:
 `docker create --name portkeep-demo-cache -p 18080:80 nginx:stable-alpine`.
+
+## Desktop app
+
+The same core and web UI in a native window (Tauri 2), with a tray icon.
+
+```bash
+cargo run -p portkeep-desktop -- --config examples/demo.toml   # run it from source
+
+cargo install tauri-cli --version "^2" --locked                # once
+cd desktop && cargo tauri build                                # PortKeep.app and a .dmg in the repo's target/release/bundle/
+```
+
+The DMG step lays out its Finder window through AppleScript, so macOS asks once
+to let your terminal control Finder. With `CI=true` it skips the layout instead.
+
+- Takes the same options as `portkeep serve` (`--config`, `--port`). Opened
+  without them, it uses the default config.
+- Closing the window keeps PortKeep running in the tray. The tray menu shows how
+  many services are running, and has Open PortKeep, Start group, Stop all,
+  Launch at login and Quit PortKeep. On macOS the Dock icon also reopens the window.
+- Quit, from the tray, the app menu (Cmd+Q), the Dock or at logout, stops every
+  process PortKeep started, like Ctrl-C on `portkeep serve`. SIGINT, SIGTERM and
+  SIGHUP do the same, and a second signal exits at once.
+- Links to services open in your browser; the window shows only PortKeep's UI.
+- Launch at login is off by default. Turned on, it adds a LaunchAgent
+  (`~/Library/LaunchAgents/PortKeep.plist`) that starts the app in the tray,
+  without its window, from where the app is and with the config file in use at
+  that moment (and `--port`, if one was given). After moving the app or to use
+  another config, turn it off and on again.
+- One app at a time: launching it again brings the running app's window forward
+  (at login it stays in the tray), and that launch's config and port are not
+  used. The app and `portkeep serve` cannot share a config or a port; whichever
+  starts second says so (the app in a dialog) and exits.
+- Opened from Finder, the Dock or at login, the app takes PATH, and
+  `PORTKEEP_CONFIG` if you export it, from your login shell (`$SHELL -ilc`), so
+  services find the same tools as in a terminal and the app uses the same config.
+  Started from a terminal, it keeps the terminal's environment.
+- The app binary is also the CLI and MCP server: any command but `serve` runs as
+  `portkeep` would, for example
+  `claude mcp add portkeep -- /Applications/PortKeep.app/Contents/MacOS/portkeep-desktop mcp`.
+  On Windows the app has no console, so use `portkeep.exe` for the CLI there.
+- The builds are not signed or notarized. Distributing the app needs an Apple
+  Developer ID certificate (`APPLE_SIGNING_IDENTITY`) and notarization credentials
+  for `cargo tauri build`; none are set up yet.
+
+The app is its own crate in a Cargo workspace (`desktop/`), not a feature of
+`portkeep`: Tauri needs its own `build.rs`, `tauri.conf.json` and icons, and
+`cargo build` and `cargo test` at the root never build Tauri. Test the app with
+`cargo test -p portkeep-desktop`.
 
 ## CLI
 
@@ -41,7 +90,8 @@ prints the reason and the service's last log lines.
 ## AI agents (MCP)
 
 `portkeep mcp` is an MCP server on stdio with five tools: `status`, `start`,
-`stop`, `restart`, `logs`. It needs the core running (`portkeep serve`).
+`stop`, `restart`, `logs`. It needs the core running (`portkeep serve` or the
+desktop app).
 
 ```bash
 claude mcp add portkeep -- /path/to/portkeep mcp
@@ -113,8 +163,8 @@ Unknown keys are rejected, so typos fail loudly.
   behind Docker's port proxy holds the connection open, and an image HEALTHCHECK
   must report healthy before the service is ready.
 - Starting a process whose port is already taken fails at once.
-- Quitting PortKeep (Ctrl-C, SIGTERM, or closing its terminal) stops every process it
-  started; a second Ctrl-C quits at once. Docker containers are left running and are
+- Quitting PortKeep (Ctrl-C, SIGTERM, closing its terminal, or Quit in the desktop
+  app) stops every process it started; a second Ctrl-C quits at once. Docker containers are left running and are
   picked up again on the next launch.
 - Docker is driven through the `docker` CLI; "Docker is not running" is reported, not crashed on.
 
@@ -309,6 +359,8 @@ used_bytes, over, events }`. Start, stop, restart and restore results carry
 
 - Windows: code paths exist (cmd.exe, CREATE_NEW_PROCESS_GROUP, taskkill /T) but are
   not compiled or tested yet. Children that outlive their parent need a Job Object.
+- Desktop app: tested on macOS only. The Windows and Linux bundles are configured
+  but untested; on Linux the tray needs a desktop with tray support.
 - Processes left by an earlier PortKeep that was killed with SIGKILL are stopped at the
   next launch, not adopted, so they restart (after a short gap) rather than carry on.
   On Windows they are not tracked yet.

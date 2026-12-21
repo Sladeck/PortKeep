@@ -1,0 +1,425 @@
+//! PortKeep desktop app: the core with its web UI in a native window, and a
+//! tray menu. Closing the window keeps it running in the tray; Quit stops
+//! every service it started, like Ctrl-C on `portkeep serve`.
+//!
+//! Given any command but `serve` (`status`, `start`, `mcp`…), the binary is the
+//! CLI and MCP server instead, exactly like `portkeep`.
+
+// No console window on Windows. That also hides CLI output there: use `portkeep.exe`.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+/// Print without panicking when the terminal is gone (after SIGHUP, `eprintln!` would).
+macro_rules! say {
+    ($($t:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
+#[cfg(target_os = "macos")]
+mod login_path;
+mod tray;
+
+use portkeep::{Caller, OpResult, Server};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+const WINDOW: &str = "main";
+/// Given by Launch at login: start in the tray, without the window.
+const HIDDEN: &str = "--hidden";
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let (rest, hidden) = app_args(&argv);
+    let args = match portkeep::parse(rest.clone()) {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
+    if args.command != "serve" {
+        if hidden {
+            // An option of the app only: refuse it as `portkeep` would.
+            return portkeep::parse(argv).err().unwrap_or(ExitCode::from(2));
+        }
+        return match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt.block_on(portkeep::run(args)),
+            Err(e) => {
+                say!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "macos")]
+    let args = {
+        login_path::apply();
+        // PORTKEEP_CONFIG may come from the login shell: resolve the default config again.
+        match portkeep::parse(rest) {
+            Ok(args) => args,
+            Err(code) => return code,
+        }
+    };
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            say!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Tauri, the core and the API share this runtime.
+    tauri::async_runtime::set(rt.handle().clone());
+    run_app(&args.config, args.port, hidden)
+}
+
+/// Take out what only the app reads, from the front only, so that a CLI
+/// argument is never touched: the `-psn_…` that older macOS versions pass to
+/// apps opened from Finder, then `--hidden`.
+fn app_args(argv: &[String]) -> (Vec<String>, bool) {
+    let mut rest = argv;
+    if rest.first().is_some_and(|a| a.starts_with("-psn_")) {
+        rest = &rest[1..];
+    }
+    let hidden = rest.first().is_some_and(|a| a == HIDDEN);
+    if hidden {
+        rest = &rest[1..];
+    }
+    (rest.to_vec(), hidden)
+}
+
+/// What Launch at login runs: this binary, in the tray, with this config (and port).
+fn login_args(config: &Path, port: Option<u16>) -> Vec<String> {
+    let mut args = vec![HIDDEN.to_string(), "--config".into(), config.display().to_string()];
+    if let Some(port) = port {
+        args.extend(["--port".into(), port.to_string()]);
+    }
+    args
+}
+
+/// What the event loop, the menus, the tray and the signal task share.
+pub struct Shared {
+    /// The core and its API, once started.
+    server: OnceLock<Server>,
+    /// A quit has begun: later ones are ignored and the tray stops updating.
+    pub quitting: AtomicBool,
+    /// Services are stopped: the app may exit now.
+    done: AtomicBool,
+    /// Held while services stop, so that a second shutdown waits for the first.
+    stopping: tokio::sync::Mutex<()>,
+    pub tray: Mutex<Option<tray::Items>>,
+}
+
+impl Shared {
+    async fn stop_services(&self) {
+        let _one_at_a_time = self.stopping.lock().await;
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(server) = self.server.get() {
+            server.shutdown().await;
+        }
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+fn run_app(config: &Path, port: Option<u16>, hidden: bool) -> ExitCode {
+    let shared = Arc::new(Shared {
+        server: OnceLock::new(),
+        quitting: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+        stopping: tokio::sync::Mutex::new(()),
+        tray: Mutex::new(None),
+    });
+    let builder = tauri::Builder::default()
+        // First: a second launch hands its arguments to this one and exits
+        // before any other setup runs, so no second core ever starts.
+        .plugin(tauri_plugin_single_instance::init({
+            let shared = shared.clone();
+            move |app, argv, _cwd| {
+                // `argv[0]` is the program. Other options are ignored: this app keeps its config.
+                if !app_args(argv.get(1..).unwrap_or_default()).1 {
+                    show_window(app, &shared);
+                }
+            }
+        }))
+        // Off until the user turns it on from the tray.
+        .plugin(tauri_plugin_autostart::Builder::new().args(login_args(config, port)).build())
+        .plugin(tauri_plugin_dialog::init())
+        .on_menu_event({
+            let shared = shared.clone();
+            move |app, event| on_menu(app, &shared, event.id().as_ref())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                // Closing the window keeps PortKeep running in the tray.
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .setup({
+            let (shared, config) = (shared.clone(), config.to_path_buf());
+            move |app| {
+                start(app.handle(), &shared, &config, port, hidden);
+                Ok(())
+            }
+        });
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(app_menu);
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(e) => {
+            say!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    app.run(move |app, event| match event {
+        // Quit from the tray or app menu, a signal, or `exit()`: stop services first.
+        RunEvent::ExitRequested { api, .. } if !shared.done.load(Ordering::SeqCst) => {
+            api.prevent_exit();
+            quit(app, &shared);
+        }
+        // Quit from the Dock, logout and shutdown end the app without asking
+        // (macOS `terminate:`). Nothing can delay that, so stop services here.
+        RunEvent::Exit if !shared.done.load(Ordering::SeqCst) => {
+            shared.quitting.store(true, Ordering::SeqCst);
+            say!("stopping services…");
+            tauri::async_runtime::block_on(shared.stop_services());
+        }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_window(app, &shared),
+        _ => {}
+    });
+    ExitCode::SUCCESS
+}
+
+/// Start the core, then the window, the tray and the signal handler. On failure,
+/// say why in a dialog and exit.
+fn start(app: &AppHandle, shared: &Arc<Shared>, config: &Path, port: Option<u16>, hidden: bool) {
+    let server = match tauri::async_runtime::block_on(Server::start(config, port)) {
+        Ok(server) => server,
+        Err(e) => return startup_failed(app, shared, e),
+    };
+    let (url, core) = (server.url(), server.core.clone());
+    let _ = shared.server.set(server);
+    if let Err(e) = open_window(app, &url, !hidden) {
+        tauri::async_runtime::block_on(shared.stop_services());
+        return startup_failed(app, shared, format!("cannot open the window: {e}"));
+    }
+    if let Err(e) = tray::create(app, shared, core) {
+        say!("note: no tray icon: {e}");
+    }
+    watch_signals(app.clone(), shared.clone());
+}
+
+fn startup_failed(app: &AppHandle, shared: &Arc<Shared>, error: String) {
+    say!("error: {error}");
+    let mut text = error.clone();
+    if error.contains("already running") {
+        text.push_str("\n\nIf another PortKeep is running (the app, or \"portkeep serve\" in a terminal), quit it first.");
+    }
+    let (handle, shared) = (app.clone(), shared.clone());
+    // Not `blocking_show`: this runs on the main thread, which the dialog needs.
+    app.dialog().message(text).title("PortKeep could not start").kind(MessageDialogKind::Error).show(move |_| {
+        shared.done.store(true, Ordering::SeqCst);
+        handle.exit(1);
+    });
+}
+
+fn open_window(app: &AppHandle, url: &str, visible: bool) -> Result<(), String> {
+    let url: Url = url.parse().map_err(|e| format!("{e}"))?;
+    let origin = url.origin();
+    WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::External(url))
+        .title("PortKeep")
+        .inner_size(1100.0, 720.0)
+        .min_inner_size(640.0, 400.0)
+        .visible(visible)
+        // The window shows only PortKeep's own UI; other links open in the browser.
+        .on_navigation(move |u| {
+            if u.origin() == origin {
+                return true;
+            }
+            open_in_browser(u);
+            false
+        })
+        // The UI's port links use target=_blank.
+        .on_new_window(|u, _| {
+            open_in_browser(&u);
+            NewWindowResponse::Deny
+        })
+        .build()
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
+fn open_in_browser(url: &Url) {
+    if !matches!(url.scheme(), "http" | "https") {
+        return;
+    }
+    if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
+        say!("cannot open {url}: {e}");
+    }
+}
+
+fn show_window(app: &AppHandle, shared: &Shared) {
+    if shared.quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn on_menu(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
+    let core = shared.server.get().map(|s| s.core.clone());
+    match id {
+        tray::OPEN => show_window(app, shared),
+        tray::QUIT => quit(app, shared),
+        tray::LOGIN => tray::toggle_login(app, shared),
+        tray::STOP_ALL => {
+            if let Some(core) = core {
+                tauri::async_runtime::spawn(async move { report(&core.stop_all().await) });
+            }
+        }
+        _ => {
+            if let (Some(core), Some(group)) = (core, id.strip_prefix(tray::GROUP)) {
+                let group = group.to_string();
+                tauri::async_runtime::spawn(async move {
+                    match core.start_as(&group, Caller::User).await {
+                        Ok(results) => report(&results),
+                        Err(e) => say!("start {group}: {e:#}"),
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// The result lines, as `portkeep start` prints them. Failures also show in the window.
+fn report(results: &[OpResult]) {
+    use std::io::Write;
+    for r in results {
+        let _ = writeln!(std::io::stdout(), "{}", r.line);
+    }
+}
+
+/// Stop every service PortKeep started, then exit. Runs once; the window
+/// hides at once and the tray says so while services stop.
+fn quit(app: &AppHandle, shared: &Arc<Shared>) {
+    if shared.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let _ = window.hide();
+    }
+    let (app, shared) = (app.clone(), shared.clone());
+    tauri::async_runtime::spawn(async move {
+        shared.stop_services().await;
+        app.exit(0);
+    });
+}
+
+/// Ctrl-C, SIGTERM or SIGHUP quit like the Quit item, or join a quit already
+/// under way; a second one exits at once, as with `portkeep serve`.
+fn watch_signals(app: AppHandle, shared: Arc<Shared>) {
+    tauri::async_runtime::spawn(async move {
+        portkeep::shutdown_signal().await;
+        say!("stopping services… (press Ctrl-C again to quit at once)");
+        quit(&app, &shared);
+        portkeep::shutdown_signal().await;
+        say!("forced quit: services may still be running");
+        // `exit` skips Tauri's cleanup, which would remove the single-instance socket.
+        tauri_plugin_single_instance::destroy(&app);
+        std::process::exit(130);
+    });
+}
+
+/// The macOS app menu. Its Quit is ours: the standard item ends the app at
+/// once, before services are stopped.
+#[cfg(target_os = "macos")]
+fn app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem as Item, Submenu};
+    let about = AboutMetadata {
+        name: Some(app.package_info().name.clone()),
+        version: Some(app.package_info().version.to_string()),
+        ..Default::default()
+    };
+    let quit = MenuItem::with_id(app, tray::QUIT, "Quit PortKeep", true, Some("CmdOrCtrl+Q"))?;
+    Menu::with_items(
+        app,
+        &[
+            &Submenu::with_items(
+                app,
+                "PortKeep",
+                true,
+                &[
+                    &Item::about(app, None, Some(about))?,
+                    &Item::separator(app)?,
+                    &Item::hide(app, None)?,
+                    &Item::hide_others(app, None)?,
+                    &Item::show_all(app, None)?,
+                    &Item::separator(app)?,
+                    &quit,
+                ],
+            )?,
+            &Submenu::with_items(
+                app,
+                "Edit",
+                true,
+                &[
+                    &Item::undo(app, None)?,
+                    &Item::redo(app, None)?,
+                    &Item::separator(app)?,
+                    &Item::cut(app, None)?,
+                    &Item::copy(app, None)?,
+                    &Item::paste(app, None)?,
+                    &Item::select_all(app, None)?,
+                ],
+            )?,
+            &Submenu::with_items(
+                app,
+                "Window",
+                true,
+                &[&Item::minimize(app, None)?, &Item::separator(app)?, &Item::close_window(app, None)?],
+            )?,
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn app_args_takes_out_psn_and_hidden_from_the_front_only() {
+        let (rest, hidden) = app_args(&strings(&["-psn_0_12345", "--hidden", "--config", "/a.toml"]));
+        assert_eq!(rest, ["--config", "/a.toml"]);
+        assert!(hidden);
+        let (rest, hidden) = app_args(&strings(&["status", "--port", "17717"]));
+        assert_eq!(rest, ["status", "--port", "17717"]);
+        assert!(!hidden);
+        // A CLI argument that happens to look like ours stays.
+        let (rest, hidden) = app_args(&strings(&["logs", "x", "--grep", "--hidden"]));
+        assert_eq!(rest, ["logs", "x", "--grep", "--hidden"]);
+        assert!(!hidden);
+    }
+
+    #[test]
+    fn login_args_start_hidden_with_the_same_config_and_port() {
+        assert_eq!(login_args(Path::new("/c/p.toml"), None), ["--hidden", "--config", "/c/p.toml"]);
+        assert_eq!(
+            login_args(Path::new("/c/p.toml"), Some(17717)),
+            ["--hidden", "--config", "/c/p.toml", "--port", "17717"]
+        );
+        // What the login item runs must parse back to the same command line.
+        let args = portkeep::parse(app_args(&login_args(Path::new("/c/p.toml"), Some(17717))).0).ok().unwrap();
+        assert_eq!((args.command.as_str(), args.config.as_path(), args.port), ("serve", Path::new("/c/p.toml"), Some(17717)));
+    }
+}

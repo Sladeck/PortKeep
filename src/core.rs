@@ -363,6 +363,16 @@ impl Core {
         Ok(self.stop_targets(&cfg, &targets, caller).await)
     }
 
+    /// Stop every service that is not stopped, dependents first: the desktop
+    /// tray's Stop all. Like any stop by the user, they are no longer wanted.
+    pub async fn stop_all(self: &Arc<Self>) -> Vec<OpResult> {
+        let cfg = self.config();
+        let targets: Vec<String> =
+            cfg.services.keys().filter(|n| self.state_of(n) != State::Stopped).cloned().collect();
+        self.session.unwant(&cfg.stop_order(&targets));
+        self.stop_targets(&cfg, &targets, Caller::User).await
+    }
+
     async fn stop_targets(self: &Arc<Self>, cfg: &Config, targets: &[String], caller: Caller) -> Vec<OpResult> {
         let mut out = Vec::new();
         for s in cfg.stop_order(targets) {
@@ -1609,6 +1619,24 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(pids_matching(&marker).is_empty(), "children survived the stop");
         assert_eq!(c.state_of("tree"), State::Stopped);
+    }
+
+    #[tokio::test]
+    async fn stop_all_stops_dependents_first_and_skips_stopped_services() {
+        let c = core(
+            "[services.db]\ncmd = \"exec sleep 300\"\n\
+             [services.api]\ncmd = \"exec sleep 301\"\nneeds = [\"db\"]\n\
+             [services.idle]\ncmd = \"exec sleep 302\"\n",
+        );
+        let r = c.start("api").await.unwrap();
+        assert!(r.iter().all(|r| r.ok), "{r:?}");
+        let r = c.stop_all().await;
+        let names: Vec<&str> = r.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["api", "db"], "{r:?}");
+        assert!(r.iter().all(|r| r.ok), "{r:?}");
+        for s in ["api", "db", "idle"] {
+            assert_eq!(c.state_of(s), State::Stopped, "{s}");
+        }
     }
 
     #[tokio::test]
