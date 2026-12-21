@@ -305,12 +305,6 @@ POST needs an `X-PortKeep: 1` header.
 used_bytes, over, events }`. Start, stop, restart and restore results carry
 `budget: true` on memory budget lines.
 
-## Build note (this Mac)
-
-The Command Line Tools linker cannot read the MacOSX27.0 SDK, so
-`.cargo/config.toml` (git-ignored) pins `SDKROOT` to the 26.5 SDK. Delete it once
-the Command Line Tools are updated.
-
 ## Known gaps
 
 - Windows: code paths exist (cmd.exe, CREATE_NEW_PROCESS_GROUP, taskkill /T) but are
