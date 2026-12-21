@@ -1,7 +1,7 @@
 //! Local HTTP API and the web UI. Bound to loopback only; requests from other
 //! origins or with a foreign Host header are refused.
 
-use crate::core::Core;
+use crate::core::{Caller, Core};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -18,6 +18,14 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 /// Custom header every mutating request must carry. Browsers cannot add it
 /// cross-origin without a CORS preflight, which this server never approves.
 pub const CLIENT_HEADER: &str = "x-portkeep";
+
+/// Set by the MCP server: the request comes from an AI agent, so services with
+/// `ai = false` are hidden.
+pub const AGENT_HEADER: &str = "x-portkeep-agent";
+
+fn caller(headers: &HeaderMap) -> Caller {
+    if headers.contains_key(AGENT_HEADER) { Caller::Agent } else { Caller::User }
+}
 
 pub fn router(core: Arc<Core>, port: u16) -> Router {
     Router::new()
@@ -60,8 +68,8 @@ async fn index() -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], Html(INDEX_HTML))
 }
 
-async fn status(State(core): State<Arc<Core>>) -> impl IntoResponse {
-    Json(core.snapshot())
+async fn status(State(core): State<Arc<Core>>, headers: HeaderMap) -> impl IntoResponse {
+    Json(core.snapshot_as(caller(&headers)))
 }
 
 fn op_response(r: anyhow::Result<Vec<crate::core::OpResult>>) -> Response {
@@ -86,16 +94,19 @@ where
     }
 }
 
-async fn start(State(core): State<Arc<Core>>, Path(name): Path<String>) -> Response {
-    detached(async move { core.start(&name).await }).await
+async fn start(State(core): State<Arc<Core>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    let who = caller(&headers);
+    detached(async move { core.start_as(&name, who).await }).await
 }
 
-async fn stop(State(core): State<Arc<Core>>, Path(name): Path<String>) -> Response {
-    detached(async move { core.stop(&name).await }).await
+async fn stop(State(core): State<Arc<Core>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    let who = caller(&headers);
+    detached(async move { core.stop_as(&name, who).await }).await
 }
 
-async fn restart(State(core): State<Arc<Core>>, Path(name): Path<String>) -> Response {
-    detached(async move { core.restart(&name).await }).await
+async fn restart(State(core): State<Arc<Core>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
+    let who = caller(&headers);
+    detached(async move { core.restart_as(&name, who).await }).await
 }
 
 #[derive(Deserialize)]
@@ -104,9 +115,14 @@ struct LogQuery {
     grep: Option<String>,
 }
 
-async fn logs(State(core): State<Arc<Core>>, Path(name): Path<String>, Query(q): Query<LogQuery>) -> Response {
+async fn logs(
+    State(core): State<Arc<Core>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<LogQuery>,
+) -> Response {
     let lines = q.lines.unwrap_or(200).clamp(1, 5000);
-    match core.logs(&name, lines, q.grep.as_deref()).await {
+    match core.logs_as(&name, lines, q.grep.as_deref(), caller(&headers)).await {
         Ok(lines) => Json(json!({ "lines": lines })).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "error": e.to_string() }))).into_response(),
     }

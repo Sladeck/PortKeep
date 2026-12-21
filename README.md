@@ -3,8 +3,9 @@
 Start, stop and watch local dev servers of any kind (plain processes, Docker
 containers, Compose services) from one place.
 
-Milestone 1: core daemon + local web UI. AI control (MCP + CLI), session
-restore, memory budget and the native Tauri shell come next.
+Done: core daemon + local web UI (milestone 1), CLI and MCP server for AI
+agents (milestone 2). Session restore, memory budget and the native Tauri shell
+come next.
 
 ## Run
 
@@ -19,6 +20,41 @@ Config path: `--config`, else `$PORTKEEP_CONFIG`, else `~/.config/portkeep/confi
 
 The demo's Docker service needs the container once:
 `docker create --name portkeep-demo-cache -p 18080:80 nginx:stable-alpine`.
+
+## CLI
+
+Talks to the running core; same plain-text output as the MCP tools.
+
+```bash
+portkeep status [NAME]                 # one line per service: shop-api running :8000
+portkeep start shop                    # service or group; waits until ready
+portkeep stop shop-web
+portkeep restart shop-api
+portkeep logs shop-api -n 50 --grep error
+portkeep status --json                 # raw JSON for scripts
+```
+
+Exit codes: 0 ok, 1 failed or PortKeep not running, 2 bad usage. A failed start
+prints the reason and the service's last log lines.
+
+## AI agents (MCP)
+
+`portkeep mcp` is an MCP server on stdio with five tools: `status`, `start`,
+`stop`, `restart`, `logs`. It needs the core running (`portkeep serve`).
+
+```bash
+claude mcp add portkeep -- /path/to/portkeep mcp
+```
+
+- Replies are plain text; `start` blocks until ready, so agents never poll.
+- `logs` returns 20 lines by default (at most 200, lines cut at 300 characters).
+- Only configured services can be controlled; there is no exec tool.
+- Services with `ai = false` are invisible to agents. Starting a visible service
+  still starts the hidden services it needs, without naming them. This keeps a
+  service out of an agent's way; it is not a security boundary (an agent with a
+  shell can use the CLI, which shows everything).
+- Speaks MCP 2026-07-28 (per-request version, `server/discover`) and the older
+  `initialize` handshake (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05).
 
 ## Config
 
@@ -39,6 +75,7 @@ port = 8000
 needs = ["shop-db"]
 ready = { http = "http://localhost:8000/health", timeout = 60 }
 stop_timeout = 5                # seconds between SIGTERM and SIGKILL
+ai = false                      # hide from AI agents (MCP)
 
 [services.shop-mail]
 type = "compose"

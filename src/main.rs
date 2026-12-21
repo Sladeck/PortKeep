@@ -14,12 +14,15 @@ macro_rules! out {
 }
 
 mod api;
+mod client;
 mod config;
 mod core;
 mod docker;
 mod health;
 mod logs;
+mod mcp;
 mod proc;
+mod text;
 
 use config::Config;
 use std::path::PathBuf;
@@ -29,21 +32,46 @@ const USAGE: &str = "\
 PortKeep: start, stop and watch your local dev servers.
 
 Usage:
-  portkeep [serve] [--config PATH] [--port N]   Run the core and web UI
-  portkeep check [--config PATH]                Validate the config and print start order
+  portkeep [serve]                 Run the core and web UI
+  portkeep status [NAME]           One line per service (all, or a service or group)
+  portkeep start NAME              Start a service or group and what it needs; waits until ready
+  portkeep stop NAME               Stop a service or group
+  portkeep restart NAME            Restart a service or group; waits until ready
+  portkeep logs NAME [-n N] [--grep REGEX]
+                                   Recent log lines (default 20)
+  portkeep mcp                     MCP server on stdio, for AI agents
+  portkeep check                   Validate the config and print start order
 
-Config defaults to $PORTKEEP_CONFIG or ~/.config/portkeep/config.toml.";
+Options:
+  --config PATH   Config file (default: $PORTKEEP_CONFIG or ~/.config/portkeep/config.toml)
+  --port N        Core API port (default: api_port from the config, else 7717)
+  --json          Raw JSON instead of text (status, start, stop, restart, logs)
+
+Exit codes: 0 ok, 1 failed or PortKeep not running, 2 bad usage.";
+
+const COMMANDS: &[&str] = &["serve", "check", "mcp", "status", "start", "stop", "restart", "logs"];
 
 struct Args {
     command: String,
+    positional: Vec<String>,
     config: PathBuf,
     port: Option<u16>,
+    json: bool,
+    lines: Option<usize>,
+    grep: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
-    let mut args = Args { command: "serve".into(), config: config::default_config_path(), port: None };
+    let mut args = Args {
+        command: String::new(),
+        positional: Vec::new(),
+        config: config::default_config_path(),
+        port: None,
+        json: false,
+        lines: None,
+        grep: None,
+    };
     let mut it = std::env::args().skip(1);
-    let mut saw_command = false;
     while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" | "help" => return Err(String::new()),
@@ -52,15 +80,66 @@ fn parse_args() -> Result<Args, String> {
                 let v = it.next().ok_or("--port needs a number")?;
                 args.port = Some(v.parse().map_err(|_| format!("invalid port '{v}'"))?);
             }
-            "serve" | "check" if !saw_command => {
-                args.command = a;
-                saw_command = true;
+            "--json" => args.json = true,
+            "--lines" | "-n" => {
+                let v = it.next().ok_or("--lines needs a number")?;
+                args.lines = Some(v.parse().map_err(|_| format!("invalid line count '{v}'"))?);
             }
-            other => return Err(format!("unknown argument '{other}'")),
+            "--grep" | "-g" => args.grep = Some(it.next().ok_or("--grep needs a pattern")?),
+            flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}'")),
+            word if args.command.is_empty() => {
+                if !COMMANDS.contains(&word) {
+                    return Err(format!("unknown command '{word}'"));
+                }
+                args.command = a;
+            }
+            _ => args.positional.push(a),
         }
+    }
+    if args.command.is_empty() {
+        args.command = "serve".into();
+    }
+    let n = args.positional.len();
+    let ok = match args.command.as_str() {
+        "status" => n <= 1,
+        "start" | "stop" | "restart" | "logs" => n == 1,
+        _ => n == 0,
+    };
+    if !ok {
+        return Err(match args.command.as_str() {
+            "status" => "status takes at most one name".into(),
+            "start" | "stop" | "restart" | "logs" => format!("{} needs exactly one service or group name", args.command),
+            c => format!("{c} takes no arguments"),
+        });
     }
     args.config = std::path::absolute(&args.config).unwrap_or(args.config);
     Ok(args)
+}
+
+/// status / start / stop / restart / logs: talk to the running core and print its answer.
+async fn cli(args: &Args) -> ExitCode {
+    let c = client::Client { port: client::resolve_port(&args.config, args.port), agent: false };
+    let name = args.positional.first().map(String::as_str).unwrap_or("");
+    let lines = args.lines.unwrap_or(20).clamp(1, 5000);
+    let grep = args.grep.as_deref();
+    let res = match (args.command.as_str(), args.json) {
+        ("status", true) => c.status_json(args.positional.first().map(String::as_str)).await,
+        ("status", false) => c.status(args.positional.first().map(String::as_str)).await,
+        ("logs", true) => c.raw("GET", &client::logs_path(name, lines, grep)).await,
+        ("logs", false) => c.logs(name, lines, grep, usize::MAX).await,
+        (verb, true) => c.raw("POST", &format!("/api/{verb}/{}", client::escape(name))).await,
+        (verb, false) => c.action(verb, name, usize::MAX).await,
+    };
+    match res {
+        Ok(text) => {
+            out!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(text) => {
+            say!("{text}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn load(path: &std::path::Path) -> Result<Config, String> {
@@ -193,6 +272,12 @@ async fn main() -> ExitCode {
     };
     match args.command.as_str() {
         "check" => check(&args.config),
-        _ => serve(args).await,
+        "serve" => serve(args).await,
+        "mcp" => {
+            let port = client::resolve_port(&args.config, args.port);
+            mcp::serve(client::Client { port, agent: true }).await;
+            ExitCode::SUCCESS
+        }
+        _ => cli(&args).await,
     }
 }

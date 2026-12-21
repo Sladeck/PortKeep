@@ -95,8 +95,7 @@ pub struct Service {
     pub needs: Vec<String>,
     pub ready: Ready,
     pub keep_alive: bool,
-    /// Visible to AI agents (MCP / CLI, milestone 2).
-    #[allow(dead_code)]
+    /// Visible to AI agents (MCP). `ai = false` hides the service from them.
     pub ai: bool,
     pub container: Option<String>,
     pub compose_file: Option<PathBuf>,
