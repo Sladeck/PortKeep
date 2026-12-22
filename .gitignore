@@ -3,3 +3,5 @@
 /.cargo/config.toml
 # Written by tauri-build on every build
 /desktop/gen/schemas
+# Personal feature list
+/documentation/

@@ -20,17 +20,22 @@ macro_rules! out {
 mod api;
 mod client;
 mod config;
+mod config_edit;
 mod core;
+mod detect;
 mod docker;
+mod favourites;
 mod health;
 mod logs;
 mod memory;
 mod mcp;
 mod proc;
 mod session;
+mod system;
 mod text;
 
 pub use core::{Caller, Core, OpResult, Snapshot, State};
+pub use system::{Picked, System};
 
 use config::Config;
 use std::path::{Path, PathBuf};
@@ -44,22 +49,30 @@ Usage:
   portkeep [serve]                 Run the core and web UI
   portkeep status [NAME]           One line per service (all, or a service or group)
   portkeep start NAME              Start a service or group and what it needs; waits until ready
+  portkeep start --all             Start every service, in dependency order
   portkeep stop NAME               Stop a service or group
+  portkeep stop --all              Stop every service
   portkeep restart NAME            Restart a service or group; waits until ready
   portkeep logs NAME [-n N] [--grep REGEX]
                                    Recent log lines (default 20)
   portkeep restore                 Start what was running before the last quit, reboot or crash
+  portkeep detect [PATH] [--write] Propose services for a project folder (default: the current
+                                   one) as TOML; --write adds them to the config
+  portkeep discover                List projects in the usual folders, and dev servers and
+                                   containers running outside PortKeep; adds nothing
   portkeep mcp                     MCP server on stdio, for AI agents
   portkeep check                   Validate the config and print start order
 
 Options:
   --config PATH   Config file (default: $PORTKEEP_CONFIG or ~/.config/portkeep/config.toml)
   --port N        Core API port (default: api_port from the config, else 7717)
-  --json          Raw JSON instead of text (status, start, stop, restart, logs, restore)
+  --json          Raw JSON instead of text (status, start, stop, restart, logs, restore, detect,
+                  discover)
 
 Exit codes: 0 ok, 1 failed or PortKeep not running, 2 bad usage.";
 
-const COMMANDS: &[&str] = &["serve", "check", "mcp", "status", "start", "stop", "restart", "logs", "restore"];
+const COMMANDS: &[&str] =
+    &["serve", "check", "mcp", "status", "start", "stop", "restart", "logs", "restore", "detect", "discover"];
 
 pub struct Args {
     /// `serve` when none was given.
@@ -70,6 +83,8 @@ pub struct Args {
     json: bool,
     lines: Option<usize>,
     grep: Option<String>,
+    write: bool,
+    all: bool,
 }
 
 fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -81,6 +96,8 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
         json: false,
         lines: None,
         grep: None,
+        write: false,
+        all: false,
     };
     let mut it = argv.into_iter();
     while let Some(a) = it.next() {
@@ -97,6 +114,8 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 args.lines = Some(v.parse().map_err(|_| format!("invalid line count '{v}'"))?);
             }
             "--grep" | "-g" => args.grep = Some(it.next().ok_or("--grep needs a pattern")?),
+            "--write" => args.write = true,
+            "--all" => args.all = true,
             flag if flag.starts_with('-') => return Err(format!("unknown option '{flag}'")),
             word if args.command.is_empty() => {
                 if !COMMANDS.contains(&word) {
@@ -111,14 +130,23 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
         args.command = "serve".into();
     }
     let n = args.positional.len();
+    if args.write && args.command != "detect" {
+        return Err("--write only goes with detect".into());
+    }
+    if args.all && !matches!(args.command.as_str(), "start" | "stop") {
+        return Err("--all only goes with start or stop".into());
+    }
     let ok = match args.command.as_str() {
-        "status" => n <= 1,
+        "start" | "stop" if args.all => n == 0,
+        "status" | "detect" => n <= 1,
         "start" | "stop" | "restart" | "logs" => n == 1,
         _ => n == 0,
     };
     if !ok {
         return Err(match args.command.as_str() {
             "status" => "status takes at most one name".into(),
+            "detect" => "detect takes at most one folder".into(),
+            "start" | "stop" if args.all => format!("{} --all takes no name", args.command),
             "start" | "stop" | "restart" | "logs" => format!("{} needs exactly one service or group name", args.command),
             c => format!("{c} takes no arguments"),
         });
@@ -140,6 +168,8 @@ async fn cli(args: &Args) -> ExitCode {
         ("logs", false) => c.logs(name, lines, grep, usize::MAX).await,
         ("restore", true) => c.raw("POST", "/api/restore").await,
         ("restore", false) => c.restore().await,
+        (verb, true) if args.all => c.raw("POST", &format!("/api/{verb}-all")).await,
+        (verb, false) if args.all => c.all(verb, usize::MAX).await,
         (verb, true) => c.raw("POST", &format!("/api/{verb}/{}", client::escape(name))).await,
         (verb, false) => c.action(verb, name, usize::MAX).await,
     };
@@ -179,6 +209,166 @@ fn check(path: &std::path::Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `detect [PATH] [--write]`: print the services found in a project folder as TOML, or
+/// add them to the config and reload the running core.
+/// A path for a command line to copy: quoted when it has to be, `~/` kept outside the quotes.
+fn shell_path(p: &str) -> String {
+    let plain = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@".contains(c));
+    let (home, rest) = match p.strip_prefix("~/") {
+        Some(r) => ("~/", r),
+        None => ("", p),
+    };
+    if plain(rest) { format!("{home}{rest}") } else { format!("{home}'{}'", rest.replace('\'', "'\\''")) }
+}
+
+/// What Discover finds: read-only, prints only.
+async fn discover_cmd(args: &Args) -> ExitCode {
+    let cfg = match load(&args.config) {
+        Ok(c) => c,
+        Err(e) => {
+            say!("note: the config has an error, so what it has is not recognized: {e}");
+            Config::empty(&args.config)
+        }
+    };
+    // The processes a core of this config started are not offered.
+    let managed: std::collections::HashSet<u32> = session::path_for(&args.config)
+        .and_then(|p| session::load(&p).ok())
+        .map(|f| f.processes.values().map(|s| s.pid).collect())
+        .unwrap_or_default();
+    let walk = {
+        let cfg = cfg.clone();
+        tokio::task::spawn_blocking(move || detect::discover::projects(&cfg))
+    };
+    let seen = detect::running::look().await;
+    let projects = walk.await.unwrap_or_default();
+    let running = detect::running::propose(&seen, &cfg, &managed, &mut []);
+    if args.json {
+        out!("{}", serde_json::json!({ "projects": projects, "running": running }));
+        return ExitCode::SUCCESS;
+    }
+    let roots: Vec<&str> = projects.roots.iter().filter(|r| !r.missing).map(|r| r.path.as_str()).collect();
+    if projects.projects.is_empty() {
+        out!("No projects with services to add in {}", roots.join(", "));
+    } else {
+        out!("Projects with services to add:");
+        for p in &projects.projects {
+            let new: Vec<String> = p
+                .services
+                .iter()
+                .filter(|f| f.existing.is_none())
+                .map(|f| f.port.map_or(f.name.clone(), |port| format!("{} :{port}", f.name)))
+                .collect();
+            out!("  {}  {}", p.root, new.join(", "));
+            out!("    portkeep detect {} --write", shell_path(&p.root));
+        }
+    }
+    if !projects.configured.is_empty() {
+        out!("Already configured: {}", projects.configured.join(", "));
+    }
+    if !projects.unread.is_empty() {
+        out!("Not looked at, over the limits: {}", projects.unread.join(", "));
+    }
+    if projects.truncated {
+        out!("note: the folder scan stopped at its limit; set [settings] discover_roots to look elsewhere");
+    }
+    let offered: Vec<&detect::running::Item> = running.items.iter().filter(|i| i.existing.is_none()).collect();
+    out!("");
+    if offered.is_empty() {
+        out!("Nothing running outside PortKeep that it could adopt.");
+    } else {
+        out!("Running outside PortKeep:");
+        for i in &offered {
+            let port = i.port.map(|p| format!("  :{p}")).unwrap_or_default();
+            let dir = i.dir.as_deref().map(|d| format!("  in {d}")).unwrap_or_default();
+            out!("  {}  {}{port}{dir}", i.name, i.what);
+        }
+        out!("Add them with Auto-discover in the app or web UI, or copy their TOML from `portkeep discover --json`.");
+    }
+    for i in running.items.iter().filter(|i| i.existing.is_some()) {
+        out!("  ({} runs outside PortKeep, already configured as {})", i.what, i.existing.as_deref().unwrap_or(""));
+    }
+    for n in &running.notes {
+        out!("note: {n}");
+    }
+    ExitCode::SUCCESS
+}
+
+async fn detect_cmd(args: &Args) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let path = config::resolve_path(&cwd, args.positional.first().map(String::as_str).unwrap_or("."));
+    // Writing detects under the config's write lock, so what it saves is what it found.
+    let change = match args.write.then(|| config_edit::Change::begin(&args.config)).transpose() {
+        Ok(c) => c,
+        Err(e) => {
+            say!("error: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = match change.as_ref().map(|c| c.check()) {
+        Some(Ok(c)) => c,
+        Some(Err(e)) => {
+            say!("error: the config has an error; fix it first: {e:#}");
+            return ExitCode::FAILURE;
+        }
+        None => match load(&args.config) {
+            Ok(c) => c,
+            Err(e) => {
+                say!("note: the config has an error, so names already in it are not avoided: {e}");
+                Config::empty(&args.config)
+            }
+        },
+    };
+    let found = match detect::detect(&path, &cfg) {
+        Ok(p) => p,
+        Err(e) => {
+            say!("error: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if found.services.is_empty() {
+        say!("no services found in {}", found.root);
+        for n in &found.notes {
+            say!("note: {n}");
+        }
+        return ExitCode::FAILURE;
+    }
+    if !args.write {
+        match args.json {
+            true => out!("{}", serde_json::to_string_pretty(&found).unwrap_or_default()),
+            false => out!("{}", found.preview().trim_end()),
+        }
+        return ExitCode::SUCCESS;
+    }
+    let names = found.default_selection();
+    if names.is_empty() {
+        out!("nothing to add: each service found is already configured");
+        return ExitCode::SUCCESS;
+    }
+    let Some(change) = change else { return ExitCode::FAILURE };
+    let saved = match detect::save::save(change, &found, &names) {
+        Ok(s) => s,
+        Err(e) => {
+            say!("error: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let c = client::Client { port: client::resolve_port(&args.config, args.port), agent: false };
+    let reload = c.reload_if_running(&args.config).await;
+    if args.json {
+        out!("{}", serde_json::json!({ "saved": saved, "reload": reload }));
+        return ExitCode::SUCCESS;
+    }
+    out!("added {} to {}", saved.added.join(", "), saved.file);
+    if let Some(m) = &saved.included_in {
+        out!("included {} in {m}", saved.file);
+    }
+    for n in &saved.notes {
+        out!("note: {n}");
+    }
+    out!("{reload}");
+    ExitCode::SUCCESS
 }
 
 /// Whether SIGHUP was ignored when we started (`nohup`). Read before any handler is installed.
@@ -243,6 +433,8 @@ pub fn parse(argv: impl IntoIterator<Item = String>) -> Result<Args, ExitCode> {
 pub async fn run(args: Args) -> ExitCode {
     match args.command.as_str() {
         "check" => check(&args.config),
+        "detect" => detect_cmd(&args).await,
+        "discover" => discover_cmd(&args).await,
         "serve" => serve(args).await,
         "mcp" => {
             let port = client::resolve_port(&args.config, args.port);
@@ -266,7 +458,7 @@ impl Server {
     /// serve the API. Fails, with a message fit to show as is, when the config is
     /// invalid, the port is taken, or another PortKeep already runs with this
     /// config. Must be called inside a Tokio runtime.
-    pub async fn start(config: &Path, port: Option<u16>) -> Result<Server, String> {
+    pub async fn start(config: &Path, port: Option<u16>, system: Arc<dyn System>) -> Result<Server, String> {
         let cfg = load(config)?;
         let port = port.unwrap_or(cfg.settings.api_port);
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
@@ -287,7 +479,7 @@ impl Server {
         out!("PortKeep running at http://127.0.0.1:{port}  (config: {})", config.display());
         report_launch(&core, launch);
 
-        let app = api::router(core.clone(), port);
+        let app = api::router(core.clone(), port, system);
         let api = tokio::spawn(async move { axum::serve(listener, app).await });
         Ok(Server { core, port, config: config.to_path_buf(), api })
     }
@@ -308,7 +500,7 @@ impl Server {
 }
 
 async fn serve(args: Args) -> ExitCode {
-    let mut server = match Server::start(&args.config, args.port).await {
+    let mut server = match Server::start(&args.config, args.port, Arc::new(system::Tools)).await {
         Ok(s) => s,
         Err(e) => {
             say!("error: {e}");
@@ -364,5 +556,38 @@ fn report_launch(core: &std::sync::Arc<core::Core>, launch: core::Launch) {
         }
         config::Restore::Ask => out!("previous session: {list}. Restore it from the web UI or with: portkeep restore"),
         config::Restore::Never => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Result<Args, String> {
+        parse_args(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn detect_takes_a_folder_and_write() {
+        let a = args("detect ~/code/shop --write --json").unwrap();
+        assert_eq!((a.command.as_str(), a.positional.as_slice(), a.write, a.json), ("detect", &["~/code/shop".to_string()][..], true, true));
+        let a = args("detect").unwrap();
+        assert!(a.positional.is_empty() && !a.write);
+        assert_eq!(args("detect a b").err().unwrap(), "detect takes at most one folder");
+        assert_eq!(args("start web --write").err().unwrap(), "--write only goes with detect");
+        assert_eq!(args("--write").err().unwrap(), "--write only goes with detect");
+    }
+
+    #[test]
+    fn start_and_stop_take_all_and_discover_takes_nothing() {
+        assert!(args("start --all").unwrap().all);
+        assert!(args("stop --all --json").unwrap().all);
+        assert_eq!(args("start web --all").err().unwrap(), "start --all takes no name");
+        assert_eq!(args("restart --all").err().unwrap(), "--all only goes with start or stop");
+        assert_eq!(args("start").err().unwrap(), "start needs exactly one service or group name");
+        assert_eq!(args("discover --json").unwrap().command, "discover");
+        assert_eq!(args("discover ~/code").err().unwrap(), "discover takes no arguments");
+        assert_eq!(shell_path("~/code/shop"), "~/code/shop");
+        assert_eq!(shell_path("~/My Code/it's"), "~/'My Code/it'\\''s'");
     }
 }

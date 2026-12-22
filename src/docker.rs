@@ -226,6 +226,22 @@ fn parse_stats(text: &str) -> Vec<(String, String, u64)> {
         .collect()
 }
 
+/// Running containers, one per line, tab-separated: name, image, published ports, then
+/// the compose project, service, config files and folder (empty outside compose).
+pub async fn running_containers() -> Result<String, String> {
+    let format = [
+        "{{.Names}}",
+        "{{.Image}}",
+        "{{.Ports}}",
+        "{{.Label \"com.docker.compose.project\"}}",
+        "{{.Label \"com.docker.compose.service\"}}",
+        "{{.Label \"com.docker.compose.project.config_files\"}}",
+        "{{.Label \"com.docker.compose.project.working_dir\"}}",
+    ]
+    .join("\t");
+    Ok(exec(&s(&["ps", "--no-trunc", "--format", &format]), None, Duration::from_secs(5)).await?.stdout)
+}
+
 /// Ids of the running containers of each service in a compose file (several when scaled).
 pub async fn compose_ids(file: &Path) -> Result<HashMap<String, Vec<String>>, String> {
     let (mut a, dir) = compose_base(file);

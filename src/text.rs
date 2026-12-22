@@ -137,6 +137,7 @@ mod tests {
             groups,
             restore: Default::default(),
             memory: Default::default(),
+            favourites: vec![],
         }
     }
 

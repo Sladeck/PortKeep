@@ -85,6 +85,22 @@ fn visible(cfg: &Config, name: &str, caller: Caller) -> bool {
     caller == Caller::User || cfg.services.get(name).is_some_and(|s| s.ai)
 }
 
+/// The services of several names, each a service or a group, once each.
+fn expand_all(cfg: &Config, names: &[String], caller: Caller) -> Result<Vec<String>> {
+    if names.is_empty() {
+        bail!("no service chosen");
+    }
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        for s in expand_for(cfg, n, caller)? {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Like `Config::expand`, but hidden services behave as if they did not exist.
 fn expand_for(cfg: &Config, name: &str, caller: Caller) -> Result<Vec<String>> {
     if caller == Caller::User {
@@ -145,6 +161,9 @@ pub struct Snapshot {
     pub restore: RestoreStatus,
     #[serde(default)]
     pub memory: MemoryStatus,
+    /// Starred services, in the config. Empty for agents.
+    #[serde(default)]
+    pub favourites: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -210,6 +229,7 @@ pub struct Core {
     in_flight: Mutex<HashMap<String, usize>>,
     /// Set once the connection table has been read: before that, every service looks unused.
     traffic_seen: AtomicBool,
+    favourites: crate::favourites::Favourites,
 }
 
 /// Marks services as part of a start in progress until dropped.
@@ -268,7 +288,13 @@ impl Core {
     }
 
     pub fn with_session(cfg: Config, session: Session) -> Arc<Core> {
+        // Beside the session file; a core that saves no session saves no favourites either.
+        let favourites = match session.file_path() {
+            Some(p) => crate::favourites::Favourites::beside(p),
+            None => crate::favourites::Favourites::none(),
+        };
         Arc::new(Core {
+            favourites,
             cfg: RwLock::new(Arc::new(cfg)),
             rt: Mutex::default(),
             starts: Mutex::default(),
@@ -283,6 +309,23 @@ impl Core {
 
     pub fn config(&self) -> Arc<Config> {
         self.cfg.read().unwrap().clone()
+    }
+
+    pub fn state(&self, name: &str) -> State {
+        self.state_of(name)
+    }
+
+    /// Star or unstar a service, for the web UI.
+    pub fn set_favourite(&self, name: &str, on: bool) -> Result<()> {
+        if !self.config().services.contains_key(name) {
+            bail!("unknown service '{name}'");
+        }
+        self.favourites.set(name, on).map_err(|e| anyhow!("cannot save favourites: {e}"))
+    }
+
+    /// Process ids of the services this core started; each leads its process group.
+    pub fn managed_pids(&self) -> std::collections::HashSet<u32> {
+        self.rt.lock().unwrap().values().filter_map(|r| r.pid).collect()
     }
 
     fn with_rt<R>(&self, name: &str, f: impl FnOnce(&mut Runtime) -> R) -> R {
@@ -329,7 +372,7 @@ impl Core {
     async fn start_targets(self: &Arc<Self>, cfg: &Config, name: &str, targets: &[String], caller: Caller) -> Vec<OpResult> {
         let chain = cfg.start_order(targets);
         let _flight = self.fly(&chain);
-        let mut out = self.make_room(cfg, &chain, name, caller).await;
+        let (mut out, _) = self.make_room(cfg, &chain, name, caller, true).await;
         for s in chain {
             let was_running = self.state_of(&s) == State::Running;
             let r = self.start_one(&s).await;
@@ -475,14 +518,46 @@ impl Core {
     async fn restore_names(self: &Arc<Self>, names: &[String]) -> Vec<OpResult> {
         let cfg = self.config();
         let targets: Vec<String> = names.iter().filter(|n| cfg.services.contains_key(*n)).cloned().collect();
+        self.start_batch(&cfg, &targets, Caller::User, false).await
+    }
+
+    /// Start several services and groups at once, dependencies first. Unlike a single
+    /// start, a failure skips only what depends on it: the others still start.
+    pub async fn start_many_as(self: &Arc<Self>, names: &[String], caller: Caller) -> Result<Vec<OpResult>> {
+        let cfg = self.config();
+        let targets = expand_all(&cfg, names, caller)?;
+        self.want(&cfg.start_order(&targets));
+        Ok(self.start_batch(&cfg, &targets, caller, true).await)
+    }
+
+    /// Start every service, dependencies first and within the memory budget.
+    pub async fn start_all_as(self: &Arc<Self>, caller: Caller) -> Result<Vec<OpResult>> {
+        let cfg = self.config();
+        let names: Vec<String> = cfg.services.keys().filter(|n| visible(&cfg, n, caller)).cloned().collect();
+        self.start_many_as(&names, caller).await
+    }
+
+    /// Stop several services and groups at once, dependents first.
+    pub async fn stop_many_as(self: &Arc<Self>, names: &[String], caller: Caller) -> Result<Vec<OpResult>> {
+        let cfg = self.config();
+        let targets = expand_all(&cfg, names, caller)?;
+        self.session.unwant(&cfg.stop_order(&targets));
+        Ok(self.stop_targets(&cfg, &targets, caller).await)
+    }
+
+    /// Start `targets` and what they need, target by target in dependency order. A
+    /// failure skips only what depends on it. The batch counts as one start for the
+    /// budget: making room for a later target never stops what an earlier one just
+    /// started. A target the user stops meanwhile is skipped. `loud`: report targets
+    /// that were already running too.
+    async fn start_batch(self: &Arc<Self>, cfg: &Config, targets: &[String], caller: Caller, loud: bool) -> Vec<OpResult> {
         let mut done = BTreeSet::new();
         let mut failed = BTreeSet::new();
         let mut out = Vec::new();
-        // The whole restore counts as one start for the budget: making room for a later
-        // target never stops what an earlier one just brought back.
-        let _flight = self.fly(&cfg.start_order(&targets));
-        // Target by target, so one the user stops while an earlier one is starting is skipped.
-        for t in cfg.start_order(&targets).into_iter().filter(|n| targets.contains(n)) {
+        // Where the batch said the budget can't be met: said once, with the latest figures.
+        let mut over_at: Option<usize> = None;
+        let _flight = self.fly(&cfg.start_order(targets));
+        for t in cfg.start_order(targets).into_iter().filter(|n| targets.contains(n)) {
             if self.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
@@ -491,13 +566,25 @@ impl Core {
             }
             let chain = cfg.start_order(std::slice::from_ref(&t));
             self.want(&chain);
-            out.extend(self.make_room(&cfg, &chain, &t, Caller::User).await);
+            let (room, over) = self.make_room(cfg, &chain, &t, caller, over_at.is_none()).await;
+            match (over, over_at) {
+                (true, Some(i)) => out.splice(i..=i, room).for_each(drop),
+                (true, None) => {
+                    over_at = Some(out.len());
+                    out.extend(room);
+                }
+                (false, _) => out.extend(room),
+            }
             for s in chain {
                 if !done.insert(s.clone()) {
                     continue;
                 }
+                let shown = visible(cfg, &s, caller);
                 if let Some(dep) = cfg.services[&s].needs.iter().find(|n| failed.contains(*n)) {
-                    out.push(OpResult::failed(&s, &format!("not started: {dep} failed"), vec![]));
+                    let dep = if visible(cfg, dep, caller) { dep.as_str() } else { "a service it needs" };
+                    if shown {
+                        out.push(OpResult::failed(&s, &format!("not started: {dep} failed"), vec![]));
+                    }
                     failed.insert(s);
                     continue;
                 }
@@ -505,8 +592,10 @@ impl Core {
                 let r = self.start_one(&s).await;
                 if !r.ok {
                     failed.insert(s);
-                    out.push(r);
-                } else if !was_running {
+                    if shown {
+                        out.push(r);
+                    }
+                } else if shown && (!was_running || (loud && targets.contains(&s))) {
                     out.push(r);
                 }
             }
@@ -613,7 +702,12 @@ impl Core {
             over: budget.over.clone(),
             events: if caller == Caller::User { budget.events.iter().cloned().collect() } else { vec![] },
         };
-        Snapshot { config_path: cfg.path.display().to_string(), services, groups, restore, memory }
+        let favourites = if caller == Caller::User {
+            self.favourites.list().into_iter().filter(|n| cfg.services.contains_key(n)).collect()
+        } else {
+            vec![]
+        };
+        Snapshot { config_path: cfg.path.display().to_string(), services, groups, restore, memory, favourites }
     }
 
     /// Re-read the config file. Running processes whose service was removed, or whose
@@ -1221,10 +1315,19 @@ impl Core {
 
     /// Before a start: stop least recently used services until `chain` (the services
     /// being started and what they need) fits, using what each used when it last ran.
-    async fn make_room(self: &Arc<Self>, cfg: &Config, chain: &[String], target: &str, caller: Caller) -> Vec<OpResult> {
-        let Some(budget) = cfg.settings.memory_budget_mb.map(|mb| mb.saturating_mul(MIB)) else { return vec![] };
+    /// The second value says the budget can't be met: the first is then the one line
+    /// that says so. `tell` makes that an event even if it was already said.
+    async fn make_room(
+        self: &Arc<Self>,
+        cfg: &Config,
+        chain: &[String],
+        target: &str,
+        caller: Caller,
+        tell: bool,
+    ) -> (Vec<OpResult>, bool) {
+        let Some(budget) = cfg.settings.memory_budget_mb.map(|mb| mb.saturating_mul(MIB)) else { return (vec![], false) };
         if self.shutting_down.load(Ordering::SeqCst) {
-            return vec![];
+            return (vec![], false);
         }
         let _g = self.budget_lock.lock().await;
         let (entries, extra) = {
@@ -1238,8 +1341,8 @@ impl Core {
         protect.extend(chain.iter().cloned());
         protect.extend(self.failed_stops());
         match memory::plan(cfg, &entries, budget, extra, &protect) {
-            Plan::Fits => vec![],
-            Plan::Stop(names) => self.budget_stop(cfg, &names, Some(target), caller).await,
+            Plan::Fits => (vec![], false),
+            Plan::Stop(names) => (self.budget_stop(cfg, &names, Some(target), caller).await, false),
             Plan::Impossible { total, floor } => {
                 let line = format!(
                     "{} budget can't be met: about {} expected, {} of it can't be stopped; nothing was stopped",
@@ -1247,8 +1350,8 @@ impl Core {
                     memory::fmt(total),
                     memory::fmt(floor)
                 );
-                self.budget_over(line.clone(), true);
-                vec![OpResult::budget(target, line)]
+                self.budget_over(line.clone(), tell);
+                (vec![OpResult::budget(target, line)], true)
             }
         }
     }
@@ -2178,6 +2281,27 @@ mod tests {
         assert_eq!(lines(&r), ["100 MB budget can't be met: about 180 MB expected, 160 MB of it can't be stopped; nothing was stopped", "ok next"]);
         assert_eq!(c.state_of("small"), State::Running);
         for n in ["big", "small", "next"] {
+            c.stop(n).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_over_the_budget_says_so_once_and_starts_everything() {
+        let c = core(&sleepers(
+            &["a", "b"],
+            "[services.big]\ncmd = \"sleep 300\"\nstop_timeout = 1\nkeep_alive = true\n[settings]\nmemory_budget_mb = 100\n",
+        ));
+        assert!(c.start("big").await.unwrap()[0].ok);
+        fake_use(&c, "big", 150, 100);
+        for n in ["a", "b"] {
+            c.with_rt(n, |r| r.last_mem = Some(10 * MIB));
+        }
+        let r = c.start_many_as(&["a".into(), "b".into()], Caller::User).await.unwrap();
+        // One line, with what the whole batch expects.
+        assert_eq!(lines(&r), ["100 MB budget can't be met: about 170 MB expected, 170 MB of it can't be stopped; nothing was stopped", "ok a", "ok b"]);
+        let events: Vec<String> = c.snapshot().memory.events.into_iter().map(|e| e.line).collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        for n in ["big", "a", "b"] {
             c.stop(n).await.unwrap();
         }
     }

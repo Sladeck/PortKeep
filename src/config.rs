@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -72,6 +72,7 @@ struct RawSettings {
     memory_budget_mb: Option<u64>,
     restore_on_launch: Option<Restore>,
     api_port: Option<u16>,
+    discover_roots: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -113,16 +114,26 @@ impl Service {
 /// 1 PiB: far above any machine, and small enough that bytes never overflow.
 const MAX_BUDGET_MB: u64 = 1 << 30;
 
+/// Where Discover looks for projects unless `[settings] discover_roots` says otherwise.
+pub const DEFAULT_DISCOVER_ROOTS: &[&str] = &["~/code", "~/dev", "~/Projects", "~/src", "~/Documents", "~/Developer"];
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub memory_budget_mb: Option<u64>,
     pub restore_on_launch: Restore,
     pub api_port: u16,
+    /// Folders Discover scans for projects, as written (`~` allowed).
+    pub discover_roots: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { memory_budget_mb: None, restore_on_launch: Restore::Ask, api_port: DEFAULT_API_PORT }
+        Settings {
+            memory_budget_mb: None,
+            restore_on_launch: Restore::Ask,
+            api_port: DEFAULT_API_PORT,
+            discover_roots: DEFAULT_DISCOVER_ROOTS.iter().map(|r| r.to_string()).collect(),
+        }
     }
 }
 
@@ -132,6 +143,10 @@ pub struct Config {
     pub services: BTreeMap<String, Service>,
     pub groups: BTreeMap<String, Vec<String>>,
     pub settings: Settings,
+    /// Every file loaded, the main one first, as [`file_key`]s.
+    pub files: Vec<PathBuf>,
+    /// The file each group is defined in, as a [`file_key`].
+    pub group_sources: BTreeMap<String, PathBuf>,
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -170,9 +185,16 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Config> {
+        Self::load_with(path, &[])
+    }
+
+    /// Load `path` as if each file in `overlay` held the given text, whether it exists
+    /// or not: checks a change to the config before it is written.
+    pub fn load_with(path: &Path, overlay: &[(PathBuf, String)]) -> Result<Config> {
+        let overlay: HashMap<PathBuf, &str> = overlay.iter().map(|(p, t)| (file_key(p), t.as_str())).collect();
         let mut cfg = Config::empty(path);
         let mut seen = HashSet::new();
-        load_file(path, true, &mut cfg, &mut seen)?;
+        load_file(path, true, &mut cfg, &mut seen, &overlay)?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -195,6 +217,12 @@ impl Config {
         } else {
             bail!("unknown service or group '{name}'")
         }
+    }
+
+    /// Discover's folders, `~` expanded and relative ones read from the main config's folder.
+    pub fn discover_roots(&self) -> Vec<PathBuf> {
+        let base = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
+        self.settings.discover_roots.iter().map(|r| resolve_path(&base, r)).collect()
     }
 
     /// Targets plus everything they need, dependencies first.
@@ -340,7 +368,7 @@ impl Config {
     }
 }
 
-fn check_name(name: &str) -> Result<()> {
+pub fn check_name(name: &str) -> Result<()> {
     let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !ok {
@@ -349,18 +377,44 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_file(path: &Path, is_main: bool, cfg: &mut Config, seen: &mut HashSet<PathBuf>) -> Result<()> {
-    let canon = path.canonicalize().with_context(|| format!("cannot open config {}", path.display()))?;
-    if !seen.insert(canon.clone()) {
+/// A file's identity: its canonical path, or, for a file not written yet, its folder's
+/// canonical path and its name.
+pub fn file_key(p: &Path) -> PathBuf {
+    if let Ok(c) = p.canonicalize() {
+        return c;
+    }
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    match (abs.parent().and_then(|d| d.canonicalize().ok()), abs.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => abs,
+    }
+}
+
+fn load_file(
+    path: &Path,
+    is_main: bool,
+    cfg: &mut Config,
+    seen: &mut HashSet<PathBuf>,
+    overlay: &HashMap<PathBuf, &str>,
+) -> Result<()> {
+    let key = file_key(path);
+    let text = match overlay.get(&key) {
+        Some(text) => text.to_string(),
+        None => {
+            let canon = path.canonicalize().with_context(|| format!("cannot open config {}", path.display()))?;
+            std::fs::read_to_string(&canon).with_context(|| format!("cannot read {}", canon.display()))?
+        }
+    };
+    if !seen.insert(key.clone()) {
         return Ok(());
     }
-    let text = std::fs::read_to_string(&canon).with_context(|| format!("cannot read {}", canon.display()))?;
-    let raw: RawFile = toml::from_str(&text).map_err(|e| anyhow!("{}: {e}", canon.display()))?;
-    let base = canon.parent().map(Path::to_path_buf).unwrap_or_default();
+    cfg.files.push(key.clone());
+    let raw: RawFile = toml::from_str(&text).map_err(|e| anyhow!("{}: {e}", key.display()))?;
+    let base = key.parent().map(Path::to_path_buf).unwrap_or_default();
     let includes: Vec<PathBuf> = raw.include.iter().map(|i| resolve_path(&base, i)).collect();
-    merge(raw, &base, &canon, is_main, cfg)?;
+    merge(raw, &base, &key, is_main, cfg)?;
     for inc in includes {
-        load_file(&inc, false, cfg, seen).with_context(|| format!("included from {}", canon.display()))?;
+        load_file(&inc, false, cfg, seen, overlay).with_context(|| format!("included from {}", key.display()))?;
     }
     Ok(())
 }
@@ -373,6 +427,9 @@ fn merge(raw: RawFile, base: &Path, source: &Path, is_main: bool, cfg: &mut Conf
         cfg.settings.memory_budget_mb = s.memory_budget_mb;
         cfg.settings.restore_on_launch = s.restore_on_launch.unwrap_or_default();
         cfg.settings.api_port = s.api_port.unwrap_or(DEFAULT_API_PORT);
+        if let Some(roots) = s.discover_roots {
+            cfg.settings.discover_roots = roots;
+        }
     }
     for (name, rs) in raw.services {
         if let Some(prev) = cfg.services.get(&name) {
@@ -402,6 +459,7 @@ fn merge(raw: RawFile, base: &Path, source: &Path, is_main: bool, cfg: &mut Conf
         if cfg.groups.contains_key(&g) {
             bail!("group '{g}' is defined twice (second in {})", source.display());
         }
+        cfg.group_sources.insert(g.clone(), source.to_path_buf());
         cfg.groups.insert(g, members);
     }
     Ok(())

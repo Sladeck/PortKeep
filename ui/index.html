@@ -7,29 +7,32 @@
 <style>
   :root {
     --bg: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #5f6b7a; --line: #e2e6eb;
-    --accent: #2f6fde; --ok: #1f9d55; --warn: #c27c0e; --bad: #d1343b; --idle: #8a94a3;
+    --accent: #2f6fde; --on-accent: #ffffff; --ok: #1f9d55; --warn: #c27c0e; --bad: #d1343b; --idle: #8a94a3;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   @media (prefers-color-scheme: dark) {
     :root { --bg: #111418; --panel: #191d23; --text: #e6e9ee; --muted: #9aa4b2; --line: #2a3039;
-            --accent: #5b92f0; --ok: #3fbf74; --warn: #e0a33a; --bad: #ef5b61; --idle: #6f7a89; }
+            --accent: #5b92f0; --on-accent: #111418; --ok: #3fbf74; --warn: #e0a33a; --bad: #ef5b61; --idle: #6f7a89; }
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
   header h1 { font-size: 17px; margin: 0; letter-spacing: -0.01em; }
-  header .path { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  header .down { color: var(--bad); font-size: 13px; flex: 1; margin: 0 8px; }
+  header .gap { width: 8px; }
+  @media (max-width: 700px) { header { padding: 12px 16px; } header .gap { display: none; } }
   main { padding: 20px 24px 40px; max-width: 1200px; margin: 0 auto; }
   h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 22px 0 10px; font-weight: 600; }
   button { font: inherit; font-size: 13px; padding: 5px 11px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; min-height: 30px; }
   button:hover:not(:disabled) { border-color: var(--accent); }
-  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   button:disabled { opacity: 0.45; cursor: default; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
   .groups { display: flex; flex-wrap: wrap; gap: 10px; }
   .group { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: flex; align-items: center; gap: 12px; }
   .group .name { font-weight: 600; }
   .group .count { color: var(--muted); font-size: 12px; }
+  #services { position: relative; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
   th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   th { font-size: 12px; color: var(--muted); font-weight: 600; }
@@ -54,8 +57,13 @@
   .msg.note { color: var(--warn); }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 24px; }
-  .empty pre { background: var(--bg); padding: 12px; border-radius: 6px; overflow: auto; font-family: var(--mono); font-size: 12.5px; }
+  .empty { background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 40px 24px; margin-top: 22px; text-align: center; }
+  .empty[hidden] { display: none; }
+  .empty h2 { margin: 0 0 6px; font-size: 17px; text-transform: none; letter-spacing: 0; color: var(--text); }
+  .empty p { margin: 0 auto 18px; max-width: 56ch; color: var(--muted); }
+  .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  .empty .buttons { justify-content: center; }
+  .empty .buttons button { padding: 8px 18px; }
   #logs { margin-top: 22px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; display: none; }
   #logs.open { display: block; }
   #logs .bar { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
@@ -67,6 +75,7 @@
   .toast.bad { border-left-color: var(--bad); }
   .toast.warn { border-left-color: var(--warn); }
   .head { display: flex; align-items: baseline; gap: 12px; }
+  .head[hidden] { display: none; }
   .head .sub { margin-left: auto; }
   .head .sub.over { color: var(--warn); }
   .banner.warn { border-left-color: var(--warn); }
@@ -76,13 +85,68 @@
   .banner[hidden] { display: none; }
   .banner .text { flex: 1; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  dialog { border: 1px solid var(--line); border-radius: 12px; padding: 0; width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 48px); background: var(--panel); color: var(--text); box-shadow: 0 16px 48px rgba(0,0,0,0.25); }
+  dialog::backdrop { background: rgba(0,0,0,0.35); }
+  dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 50px); }
+  dialog .top { padding: 18px 20px 12px; border-bottom: 1px solid var(--line); }
+  dialog h2:focus { outline: none; }
+  dialog h2 { margin: 0 0 4px; font-size: 16px; text-transform: none; letter-spacing: 0; color: var(--text); }
+  dialog .top p { margin: 0 0 12px; }
+  dialog .body { padding: 6px 20px; overflow: auto; flex: 1; }
+  dialog .foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); }
+  dialog .foot .sub { flex: 1; }
+  dialog .foot .add-error { flex-basis: 100%; margin: 0; }
+  .found { list-style: none; margin: 8px 0; padding: 0; }
+  .found > li { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+  .found label, .all { display: flex; gap: 10px; align-items: baseline; cursor: pointer; }
+  .found input, .all input { width: 16px; height: 16px; margin: 0; flex: none; position: relative; top: 2px; }
+  .found .what { min-width: 0; overflow-wrap: anywhere; }
+  .found .what > .line { display: block; }
+  .found details { margin: 6px 0 0 26px; font-size: 12.5px; }
+  .all { padding: 4px 13px; }
+  details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; padding: 3px 0; }
+  .tag.live { color: var(--text); }
+  .tag.live::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin-right: 5px; }
+  .notes { margin: 4px 0 10px; padding-left: 18px; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+  .add-error { color: var(--bad); margin: 10px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .add-error:empty { display: none; }
+  .tools { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; flex-wrap: wrap; }
+  .tools[hidden] { display: none; }
+  .tools .grow { flex: 1; }
+  .tools label { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; }
+  .selbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; padding: 6px 10px; }
+  /* Keeps its room while hidden, so rows do not move under the pointer when it shows. */
+  .selbar[hidden] { display: flex; visibility: hidden; }
+  td.pick, th.pick { width: 28px; padding-right: 0; }
+  button.star { border: none; background: none; min-height: 0; padding: 0 4px; font-size: 16px; color: var(--idle); }
+  button.star[aria-pressed="true"] { color: var(--warn); }
+  .member { font-size: 12px; color: var(--muted); }
+  .field { display: block; margin: 10px 0; }
+  .field[hidden] { display: none; }
+  .field > span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .field input, .field textarea { width: 100%; font: inherit; font-family: var(--mono); font-size: 13px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); min-height: 32px; }
+  .field textarea { min-height: 80px; resize: vertical; }
+  .field #add-paths { border-color: var(--idle); background: var(--panel); }
+  .hint { margin: -6px 0 10px; }
+  .tabs { display: flex; gap: 4px; margin: 10px 0 -13px; }
+  .tabs [role=tab] { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 6px 10px; }
+  .tabs [role=tab]:hover { border-bottom-color: var(--line); }
+  .tabs [role=tab][aria-selected=true] { border-bottom-color: var(--accent); font-weight: 600; }
+  .members { list-style: none; padding: 0; margin: 6px 0; columns: 2; }
+  .members label { display: flex; gap: 8px; align-items: center; padding: 3px 0; }
 </style>
 </head>
 <body>
 <header>
   <h1>PortKeep</h1>
-  <span class="path" id="cfgpath"></span>
-  <button id="reload" title="Re-read the config file">Reload config</button>
+  <span class="down" id="down" role="status"></span>
+  <button data-folders data-some title="Find the services of the project folders you select">Select folders</button>
+  <button data-auto data-some title="Look in your usual folders, and at what is running now">Auto-discover</button>
+  <span class="gap" data-some></span>
+  <button id="start-all" data-some title="Start every service, in dependency order">Start all</button>
+  <button id="stop-all" data-some title="Stop every running service">Stop all</button>
+  <span class="gap" data-some></span>
+  <button id="settings-open">Settings</button>
 </header>
 <main>
   <div class="banner" id="restore" role="region" aria-label="Previous session" hidden>
@@ -91,11 +155,30 @@
     <button id="restore-no">Dismiss</button>
   </div>
   <div id="groups-wrap" hidden>
-    <h2>Groups</h2>
+    <div class="head"><h2>Groups</h2><button id="group-new" title="Group services to start and stop them together">New group</button></div>
     <div class="groups" id="groups"></div>
   </div>
-  <div class="head"><h2>Services</h2><span class="sub" id="mem"></span></div>
+  <section class="empty" id="empty" aria-labelledby="empty-title" hidden>
+    <h2 id="empty-title">No services yet</h2>
+    <p>Add your dev servers to start, stop and watch them here. Select the folders of your projects, or let PortKeep look in the usual folders and at what is running now.</p>
+    <div class="buttons">
+      <button class="primary" data-folders>Select folders</button>
+      <button data-auto>Auto-discover</button>
+    </div>
+  </section>
+  <div class="head" data-some><h2>Services</h2><span class="sub" id="mem"></span></div>
   <div class="banner warn" id="over" role="status" hidden><span class="text" id="over-text"></span></div>
+  <div class="tools" id="tools" hidden>
+    <label><input type="checkbox" id="fav-only"> Favourites only</label>
+    <button id="group-new-2" title="Group services to start and stop them together">New group</button>
+    <span class="grow"></span>
+    <div class="selbar" id="selbar" role="region" aria-label="Selected services" hidden>
+      <span id="sel-count"></span>
+      <button class="primary" id="sel-start">Start selected</button>
+      <button id="sel-stop">Stop selected</button>
+      <button id="sel-clear">Clear</button>
+    </div>
+  </div>
   <div id="services"></div>
   <section id="logs" aria-label="Logs">
     <div class="bar">
@@ -111,14 +194,112 @@
   </section>
 </main>
 <div id="toasts" aria-live="polite"></div>
+<dialog id="add" aria-labelledby="add-title" aria-describedby="add-intro">
+  <form id="add-form">
+    <div class="top">
+      <h2 id="add-title" tabindex="-1">Add services</h2>
+      <p class="sub" id="add-intro"></p>
+    </div>
+    <div class="body">
+      <label class="field" id="add-type"><span>Project folders, one per line, as full paths or starting with ~</span><textarea id="add-paths" autocomplete="off" spellcheck="false" aria-describedby="add-error"></textarea></label>
+      <p id="add-status" role="status"></p>
+      <div id="add-result"></div>
+    </div>
+    <div class="foot">
+      <p class="add-error" id="add-error" role="alert"></p>
+      <button type="button" id="add-again">Look again</button>
+      <span class="sub"></span>
+      <button type="button" id="add-cancel">Cancel</button>
+      <button type="button" class="primary" id="add-find">Find services</button>
+      <button type="button" class="primary" id="add-save">Add services</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="settings" aria-labelledby="settings-title">
+  <form id="settings-form">
+    <div class="top">
+      <h2 id="settings-title" tabindex="-1">Settings</h2>
+      <div class="tabs" role="tablist" aria-labelledby="settings-title">
+        <button type="button" role="tab" id="tab-config" aria-selected="true" aria-controls="panel-config" aria-describedby="config-help">Config</button>
+      </div>
+    </div>
+    <div class="body" role="tabpanel" id="panel-config" aria-labelledby="tab-config">
+      <p id="config-help">Select Config to open the folder with the config file. Each service you added has a comment above it with its folder and app.</p>
+      <p>After you change the file, reload it:</p>
+      <button type="button" id="reload">Reload config</button>
+      <p id="settings-status" role="status"></p>
+      <p class="add-error" id="settings-error" role="alert"></p>
+    </div>
+    <div class="foot">
+      <span class="sub"></span>
+      <button type="button" id="settings-close">Close</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="ask" aria-labelledby="ask-text">
+  <form method="dialog">
+    <div class="top"><p id="ask-text"></p></div>
+    <div class="foot">
+      <span class="sub"></span>
+      <button value="no">Cancel</button>
+      <button value="yes" class="primary" id="ask-yes">Go ahead</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="grp" aria-labelledby="grp-title">
+  <form id="grp-form">
+    <div class="top">
+      <h2 id="grp-title">New group</h2>
+      <label class="field"><span>Name</span><input id="grp-name" type="text" autocomplete="off" spellcheck="false" required></label>
+    </div>
+    <div class="body">
+      <p class="sub">Services in the group. Starting the group starts them, and what they need; each keeps its own Start and Stop.</p>
+      <ul class="members" id="grp-members"></ul>
+      <p class="add-error" id="grp-error" role="alert"></p>
+    </div>
+    <div class="foot">
+      <button type="button" id="grp-delete">Delete group</button>
+      <span class="sub"></span>
+      <button type="button" id="grp-cancel">Cancel</button>
+      <button type="submit" class="primary" id="grp-save">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="edit" aria-labelledby="edit-title">
+  <form id="edit-form">
+    <div class="top">
+      <h2 id="edit-title">Edit</h2>
+    </div>
+    <div class="body">
+      <p class="msg note" id="edit-note"></p>
+      <label class="field"><span>Command</span><input id="edit-cmd" type="text" autocomplete="off" spellcheck="false"></label>
+      <label class="field"><span>Folder</span><input id="edit-dir" type="text" autocomplete="off" spellcheck="false" aria-describedby="edit-dir-now"></label>
+      <p class="sub hint" id="edit-dir-now"></p>
+      <label class="field"><span>Port (empty: none)</span><input id="edit-port" type="number" min="1" max="65535"></label>
+      <label class="field"><span>Environment, one KEY=value per line</span><textarea id="edit-env" spellcheck="false"></textarea></label>
+      <p class="add-error" id="edit-error" role="alert"></p>
+    </div>
+    <div class="foot">
+      <span class="sub" id="edit-status"></span>
+      <button type="button" id="edit-restart" hidden>Restart now</button>
+      <button type="button" id="edit-cancel">Close</button>
+      <button type="submit" class="primary" id="edit-save">Save</button>
+    </div>
+  </form>
+</dialog>
 <script>
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const busy = new Set();
 let snap = null, logName = null, follow = true, lastEvent = null;
+const selected = new Set();
+let favOnly = false;
 
-async function api(method, path) {
-  const res = await fetch(path, { method, headers: method === "GET" ? {} : { "X-PortKeep": "1" } });
+async function api(method, path, data) {
+  const headers = method === "GET" ? {} : { "X-PortKeep": "1" };
+  if (data !== undefined) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, { method, headers, body: data === undefined ? undefined : JSON.stringify(data) });
   const body = await res.json().catch(() => ({}));
   if (!res.ok && body.error === undefined) body.error = `HTTP ${res.status}`;
   return body;
@@ -141,13 +322,14 @@ function size(b) {
 }
 
 // ok: true (success), false (failure, stays until dismissed) or "warn" (memory budget).
-function toast(ok, text, detail) {
+// keep: stays until dismissed too, for what is said nowhere else.
+function toast(ok, text, detail, keep) {
   const t = document.createElement("div");
   t.className = "toast" + (ok === "warn" ? " warn" : ok ? "" : " bad");
   t.innerHTML = `<button class="x" aria-label="Dismiss">×</button>${esc(text)}` + (detail ? `<pre>${esc(detail)}</pre>` : "");
   t.querySelector(".x").onclick = () => t.remove();
   $("toasts").appendChild(t);
-  if (ok) setTimeout(() => t.remove(), ok === "warn" ? 15000 : 4000);
+  if (ok && !keep) setTimeout(() => t.remove(), ok === "warn" ? 15000 : 4000);
 }
 
 async function act(action, name) {
@@ -190,6 +372,11 @@ function focusKey() {
   if (!a || !a.dataset) return null;
   if (a.dataset.act) return `[data-act="${a.dataset.act}"][data-name="${CSS.escape(a.dataset.name)}"]`;
   if (a.dataset.logs) return `[data-logs="${CSS.escape(a.dataset.logs)}"]`;
+  for (const k of ["fav", "edit", "sel", "groupEdit"]) {
+    const attr = k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+    if (a.dataset[k] !== undefined) return `[data-${attr}="${CSS.escape(a.dataset[k])}"]`;
+  }
+  if (a.dataset.selall !== undefined) return "[data-selall]";
   return null;
 }
 
@@ -239,39 +426,50 @@ function memCell(s) {
 
 function draw() {
   if (!snap) return;
-  $("cfgpath").textContent = snap.config_path;
   drawRestore();
   drawMemory();
   const byName = Object.fromEntries(snap.services.map((s) => [s.name, s]));
 
   const groups = Object.entries(snap.groups);
   $("groups-wrap").hidden = groups.length === 0;
+  $("group-new-2").hidden = groups.length > 0;
   $("groups").innerHTML = groups.map(([g, members]) => {
     const up = members.filter((m) => byName[m]?.state === "running").length;
     const b = busy.has(g) ? "disabled" : "";
-    return `<div class="group"><div><div class="name">${esc(g)}</div><div class="count">${up}/${members.length} running</div></div>
+    return `<div class="group"><div><div class="name">${esc(g)}</div><div class="count">${up}/${members.length} running</div>
+      <div class="member">${members.map(esc).join(", ")}</div></div>
       <button class="primary" data-act="start" data-name="${esc(g)}" ${b}>Start</button>
-      <button data-act="stop" data-name="${esc(g)}" ${b}>Stop</button></div>`;
+      <button data-act="stop" data-name="${esc(g)}" ${b}>Stop</button>
+      <button data-group-edit="${esc(g)}" aria-label="Edit group ${esc(g)}">Edit</button></div>`;
   }).join("");
 
-  if (snap.services.length === 0) {
-    $("services").innerHTML = `<div class="empty"><strong>No services yet.</strong>
-      <p>Add services to <span class="mono">${esc(snap.config_path)}</span>, then press Reload config.</p>
-      <pre>[services.web]
-dir = "~/code/my-app"
-cmd = "npm run dev"
-port = 3000</pre></div>`;
-    return;
-  }
+  const none = snap.services.length === 0;
+  $("empty").hidden = !none;
+  $("tools").hidden = none;
+  for (const e of document.querySelectorAll("[data-some]")) e.hidden = none;
+  const favs = new Set(snap.favourites || []);
+  for (const n of [...selected]) if (!byName[n]) selected.delete(n);
+  // Favourites first, each part in config order; the filter keeps only them.
+  const shown = snap.services
+    .map((s, i) => [s, i])
+    .filter(([s]) => !favOnly || favs.has(s.name))
+    .sort(([a, i], [b, j]) => (favs.has(b.name) - favs.has(a.name)) || i - j)
+    .map(([s]) => s);
+  drawSelection(shown);
 
-  const rows = snap.services.map((s) => {
+  if (none) { $("services").innerHTML = ""; return; }
+
+  const rows = shown.map((s) => {
     const b = busy.has(s.name) || s.state === "stopping";
     const running = s.state === "running" || s.state === "starting";
     const msg = s.error ? `<div class="msg err">${esc(s.error)}</div>` : s.note ? `<div class="msg note">${esc(s.note)}</div>` : "";
     const needs = s.needs.length ? `<div class="sub">needs ${s.needs.map(esc).join(", ")}</div>` : "";
+    const groupsOf = s.groups.length ? `<div class="member">in ${s.groups.map(esc).join(", ")}</div>` : "";
+    const fav = favs.has(s.name);
     return `<tr class="${logName === s.name ? "selected" : ""}">
+      <td class="pick"><input type="checkbox" data-sel="${esc(s.name)}" ${selected.has(s.name) ? "checked" : ""} aria-label="Select ${esc(s.name)}"></td>
       <td>${stateCell(s)}</td>
-      <td><span class="svc">${esc(s.name)}</span>${s.keep_alive ? `<span class="tag">keep alive</span>` : ""}${needs}${msg}</td>
+      <td><button class="star" data-fav="${esc(s.name)}" aria-pressed="${fav}" aria-label="Favourite ${esc(s.name)}" title="${fav ? "Unstar" : "Star: favourites sort to the top"}">${fav ? "★" : "☆"}</button><span class="svc">${esc(s.name)}</span>${s.keep_alive ? `<span class="tag">keep alive</span>` : ""}${groupsOf}${needs}${msg}</td>
       <td class="sub">${esc(s.kind)}</td>
       <td>${portCell(s)}</td>
       <td>${memCell(s)}</td>
@@ -284,9 +482,22 @@ port = 3000</pre></div>`;
                      <button data-act="stop" data-name="${esc(s.name)}" ${b ? "disabled" : ""} title="Clear the failure">Clear</button>`
                   : `<button class="primary" data-act="start" data-name="${esc(s.name)}" ${b ? "disabled" : ""}>Start</button>`}
         <button data-logs="${esc(s.name)}">Logs</button>
+        <button data-edit="${esc(s.name)}" aria-label="Edit ${esc(s.name)}">Edit</button>
       </td></tr>`;
   }).join("");
-  $("services").innerHTML = `<table><thead><tr><th>Status</th><th>Service</th><th>Type</th><th>Port</th><th>Memory</th><th>Uptime</th><th class="sr">Actions</th></tr></thead><tbody>${rows}</tbody></table>`;
+  const all = shown.length > 0 && shown.every((s) => selected.has(s.name));
+  const empty = shown.length ? "" : `<tr><td colspan="8" class="sub">No favourites yet: star a service with ☆.</td></tr>`;
+  $("services").innerHTML = `<table><thead><tr><th class="pick"><input type="checkbox" data-selall ${all ? "checked" : ""} aria-label="Select all shown services"></th><th>Status</th><th>Service</th><th>Type</th><th>Port</th><th>Memory</th><th>Uptime</th><th class="sr">Actions</th></tr></thead><tbody>${rows}${empty}</tbody></table>`;
+  lastShown = shown.map((s) => s.name);
+}
+
+let lastShown = [];
+
+function drawSelection() {
+  const n = selected.size;
+  $("selbar").hidden = n === 0;
+  $("sel-count").textContent = `${n} selected`;
+  $("sel-start").disabled = $("sel-stop").disabled = busy.has("#batch");
 }
 
 document.addEventListener("click", (e) => {
@@ -294,11 +505,95 @@ document.addEventListener("click", (e) => {
   if (a && !a.disabled) return act(a.dataset.act, a.dataset.name);
   const l = e.target.closest("[data-logs]");
   if (l) openLogs(l.dataset.logs);
+  if (e.target.closest("[data-folders]")) return selectFolders();
+  if (e.target.closest("[data-auto]")) return openAdd(null);
+  const f = e.target.closest("[data-fav]");
+  if (f) return star(f.dataset.fav, f.getAttribute("aria-pressed") !== "true");
+  const ed = e.target.closest("[data-edit]");
+  if (ed) return openEdit(ed.dataset.edit);
+  const g = e.target.closest("[data-group-edit]");
+  if (g) return openGroup(g.dataset.groupEdit);
 });
 
+document.addEventListener("change", (e) => {
+  const c = e.target.closest("[data-sel]");
+  if (c) {
+    if (c.checked) selected.add(c.dataset.sel); else selected.delete(c.dataset.sel);
+    return render();
+  }
+  if (e.target.closest("[data-selall]")) {
+    for (const n of lastShown) if (e.target.checked) selected.add(n); else selected.delete(n);
+    render();
+  }
+});
+
+async function star(name, on) {
+  const r = await api("POST", `/api/favourite/${encodeURIComponent(name)}`, { on }).catch((e) => ({ error: e.message }));
+  if (r.error) toast(false, r.error);
+  await refresh();
+}
+
+// Results of a start or stop of several services: shown like single starts.
+function showResults(r, what) {
+  if (r.error) return toast(false, `${what}: ${r.error}`);
+  if (!r.results.length) return toast(true, `${what}: nothing to do`);
+  const failed = r.results.filter((x) => !x.ok);
+  const text = r.results.filter((x) => !x.budget).map((x) => x.line).join("\n");
+  toast(!failed.length, text, failed.flatMap((x) => x.log_tail || []).join("\n"));
+}
+
+// More than this many services affected: ask first.
+const CONFIRM_OVER = 3;
+
+// A yes-or-no question in the page. Not confirm(): the desktop app's web view answers
+// Cancel to it without showing anything.
+function ask(text, yes = "Go ahead") {
+  return new Promise((resolve) => {
+    const d = $("ask");
+    $("ask-text").textContent = text;
+    $("ask-yes").textContent = yes;
+    d.returnValue = "";
+    d.addEventListener("close", () => resolve(d.returnValue === "yes"), { once: true });
+    d.showModal();
+    $("ask-yes").focus();
+  });
+}
+
+async function batch(path, data, what, affected) {
+  if (affected.length > CONFIRM_OVER && !(await ask(`${what}: ${affected.length} services (${affected.join(", ")}). Go ahead?`))) return;
+  busy.add("#batch");
+  for (const n of affected) busy.add(n);
+  render();
+  try { showResults(await api("POST", path, data), what); }
+  catch (e) { toast(false, `${what}: ${e.message}`); }
+  busy.delete("#batch");
+  for (const n of affected) busy.delete(n);
+  await refresh();
+}
+
+const active = (s) => s.state !== "stopped";
+$("sel-start").onclick = () => {
+  const names = [...selected];
+  batch("/api/start-many", { names }, "Start selected", names);
+};
+$("sel-stop").onclick = () => {
+  const names = [...selected];
+  batch("/api/stop-many", { names }, "Stop selected", names);
+};
+$("sel-clear").onclick = () => { selected.clear(); render(); };
+$("start-all").onclick = () => {
+  const names = (snap?.services || []).filter((s) => s.state !== "running").map((s) => s.name);
+  batch("/api/start-all", undefined, "Start all", names);
+};
+$("stop-all").onclick = () => {
+  const names = (snap?.services || []).filter(active).map((s) => s.name);
+  batch("/api/stop-all", undefined, "Stop all", names);
+};
+$("fav-only").onchange = (e) => { favOnly = e.target.checked; render(); };
+
 async function refresh() {
-  try { snap = await api("GET", "/api/status"); render(); budgetToasts(); }
-  catch { $("cfgpath").textContent = "PortKeep core is not reachable"; }
+  try { snap = await api("GET", "/api/status"); render(); budgetToasts(); $("down").textContent = ""; }
+  catch { $("down").textContent = "PortKeep core is not reachable"; }
 }
 
 function openLogs(name) {
@@ -350,12 +645,394 @@ $("restore-no").onclick = async () => {
   await api("POST", "/api/restore/dismiss").catch(() => null);
   await refresh();
 };
-$("reload").onclick = async () => {
-  const r = await api("POST", "/api/reload");
-  if (r.ok) toast(true, ["Config reloaded", ...r.notes].join("\n"));
-  else toast(false, "Config not reloaded", r.error);
-  refresh();
+// ---- Add services: in folders the user selects, or found by PortKeep itself -----------
+let places = null;   // the folders to look in; null: the usual ones, and what runs now
+let typed = false;   // they were typed, for want of a folder dialog
+let rows = [];       // the services listed, in the order shown
+let looks = 0;       // an answer to an earlier look is dropped
+let picking = false; // the system's folder dialog is open
+let saving = 0;      // the look whose services are being saved
+
+// What a request that got no answer means.
+const lost = () => ({ error: "PortKeep core is not reachable", lost: true });
+const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+const sentence = (s) => (s = s.trim(), s.charAt(0).toUpperCase() + s.slice(1) + (/[.!?…]$/.test(s) ? "" : "."));
+
+const PICKING = "The folder dialog is already open. It may be behind this window.";
+
+async function selectFolders() {
+  if (picking) return say("warn", PICKING);
+  picking = true;
+  const wait = (again) => api("POST", "/api/pick-folders", { again }).catch(lost);
+  let r = await wait(false);
+  while (r.open) r = await wait(true);
+  picking = false;
+  if ($("add-error").textContent === PICKING) $("add-error").textContent = "";
+  if (r.lost) say(false, sentence(r.error));
+  else if (r.error) typeFolders(r.error);
+  else if (r.folders.length) openAdd(r.folders);
+}
+
+// In the dialog while it is open: it covers the page, and a toast there cannot be reached.
+function say(ok, text) {
+  if ($("add").open) $("add-error").textContent = text;
+  else toast(ok, text);
+}
+
+// What the dialog shows: "type" (the folders field), "look", "list" or "none".
+function addView(view) {
+  $("add-type").hidden = $("add-find").hidden = view !== "type";
+  $("add-result").hidden = view === "type" || view === "look";
+  $("add-again").hidden = view === "type" || view === "look";
+  $("add-save").hidden = view !== "list";
+}
+
+function showAdd(intro) {
+  $("add-intro").textContent = intro;
+  $("add-error").textContent = $("add-status").textContent = "";
+  if (!$("add").open) $("add").showModal();
+  $("add-title").focus();
+}
+
+function typeFolders(why) {
+  looks++;
+  showAdd(`${sentence(why)} Type the folders of your projects instead.`);
+  addView("type");
+  $("add-paths").focus();
+}
+
+function openAdd(folders, byHand = false) {
+  places = folders;
+  typed = byHand;
+  rows = [];
+  showAdd("Nothing is saved until you select Add.");
+  look();
+}
+
+async function look() {
+  const mine = ++looks;
+  // Looking again keeps what the user ticked and unticked.
+  const before = new Map(rows.map((r) => [r.key, r.ticked]));
+  addView("look");
+  $("add-error").textContent = "";
+  $("add-status").textContent = places ? "Looking in the folders you selected…" : "Looking in your usual folders and at what is running now…";
+  const r = await api("POST", "/api/discover", places ? { folders: places } : {}).catch(lost);
+  if (mine !== looks || !$("add").open) return;
+  if (r.error) {
+    $("add-status").textContent = $("add-result").textContent = "";
+    $("add-error").textContent = sentence(r.error);
+    addView(typed ? "type" : "none");
+    if (typed) $("add-paths").focus();
+    return;
+  }
+  rows = foundRows(r, before);
+  drawFound(r);
+}
+
+// One row per service to add: those of the projects found, then what runs outside
+// PortKeep and is in none of them. What runs now comes first.
+function foundRows(r, before) {
+  const out = [];
+  for (const p of r.projects.projects) {
+    for (const f of p.services) {
+      if (f.existing || f.twin) continue;
+      out.push({ ...f, key: `${p.root}\n${f.name}`, project: p, how: f.cmd || f.from, ticked: places !== null && f.selected });
+    }
+  }
+  for (const i of r.running.items) {
+    if (!i.existing) out.push({ ...i, key: i.fingerprint, running: true, how: i.cmd || i.what, ticked: false });
+  }
+  for (const row of out) if (before.has(row.key)) row.ticked = before.get(row.key);
+  return out.sort((a, b) => b.running - a.running);
+}
+
+function drawFound(r) {
+  const found = r.projects;
+  const names = new Set(rows.map((s) => s.name));
+  const items = rows.map((s, i) => {
+    // What is said of the service as a whole shows, such as a second way to run another
+    // one listed; the other checks are folded.
+    const same = s.checks.filter((c) => c.startsWith("service: ")).map((c) => c.slice(9))
+      .map((c) => (names.has(c.split(" ")[0]) ? `${c}.` : sentence(c)));
+    const checks = s.checks.filter((c) => !c.startsWith("service: "));
+    const what = [s.app, s.port != null ? `port ${s.port}` : ""].filter(Boolean).join(" · ");
+    const where = [s.dir, s.how].filter(Boolean).join(" · ");
+    return `<li><label><input type="checkbox" data-row="${i}" ${s.ticked ? "checked" : ""}><span class="what">
+      <span class="svc">${esc(s.name)}</span> <span class="sub">${esc(what)}</span>${s.running ? ` <span class="tag live">running now</span>` : ""}
+      <span class="line sub mono">${esc(where)}</span>${same.map((c) => `<span class="line sub">${esc(c)}</span>`).join("")}</span></label>
+      ${checks.length ? `<details><summary>${count(checks.length, "thing")} to check</summary><ul class="notes">${checks.map((c) => `<li>${esc(c)}</li>`).join("")}</ul></details>` : ""}</li>`;
+  }).join("");
+
+  const have = [...found.projects.flatMap((p) => p.services), ...r.running.items].map((s) => s.existing).filter(Boolean);
+  const looked = found.roots.filter((x) => !x.missing).map((x) => x.path);
+  const notes = [
+    ...found.nothing.map((n) => [`No services found in ${n.path}`, ...n.notes].join(". ") + "."),
+    found.configured.length ? `Already added: everything in ${found.configured.join(", ")}.` : "",
+    have.length ? `Already added: ${[...new Set(have)].join(", ")}.` : "",
+    found.unread.length ? `${count(found.unread.length, "project")} not looked at, because there are so many. Select their folders to add them.` : "",
+    found.truncated ? "There were too many folders to look at all of them. If a project is missing, select its folder." : "",
+  ].filter(Boolean);
+  const left = [
+    ...found.projects.flatMap((p) => p.notes.map((n) => `${p.root}: ${n}`)),
+    ...r.running.notes,
+    ...found.unread.map((u) => `${u}: not looked at`),
+  ];
+  const list = (l) => `<ul class="notes">${l.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>`;
+  $("add-result").innerHTML = `
+    ${rows.length > 1 ? `<label class="all"><input type="checkbox" id="add-all"> Select all</label>` : ""}
+    ${rows.length ? `<ul class="found">${items}</ul>` : `<div class="buttons"><button type="button" data-folders>Select ${places ? "other " : ""}folders</button></div>`}
+    ${places ? "" : `<p class="sub">Looked ${esc(looked.length ? `in ${looked.join(", ")} and ` : "")}at what is running now.</p>`}
+    ${notes.length ? list(notes) : ""}
+    ${left.length ? `<details><summary>Left out (${left.length})</summary>${list(left)}</details>` : ""}`;
+  $("add-status").textContent = !rows.length ? "No services to add."
+    : `${count(rows.length, "service")} found.${rows.some((s) => s.running) ? " Stop those running now before you start them from PortKeep." : ""}`;
+  addView(rows.length ? "list" : "none");
+  countTicked();
+}
+
+function countTicked() {
+  const n = rows.filter((s) => s.ticked).length;
+  $("add-save").textContent = saving === looks ? "Adding…" : n ? `Add ${count(n, "service")}` : "Add services";
+  const all = $("add-all");
+  if (all) {
+    all.checked = n === rows.length;
+    all.indeterminate = n > 0 && n < rows.length;
+  }
+}
+
+$("add-result").onchange = (e) => {
+  if (e.target.id === "add-all") {
+    for (const s of rows) s.ticked = e.target.checked;
+    for (const c of document.querySelectorAll("#add-result [data-row]")) c.checked = e.target.checked;
+  } else if (e.target.dataset.row) {
+    rows[+e.target.dataset.row].ticked = e.target.checked;
+  }
+  $("add-error").textContent = "";
+  countTicked();
 };
+
+// Everything ticked goes in one request: one change to the config, all or nothing.
+$("add-save").onclick = async () => {
+  if (saving === looks) return;
+  const ticked = rows.filter((s) => s.ticked);
+  if (!ticked.length) {
+    $("add-error").textContent = "Select at least one service.";
+    document.querySelector("#add-result input").focus();
+    return;
+  }
+  const projects = new Map();
+  for (const { project: p, name } of ticked.filter((s) => s.project)) {
+    if (!projects.has(p)) projects.set(p, { path: p.root, services: [], fingerprint: p.fingerprint, with_parent: p.with_parent, avoid: p.avoid });
+    projects.get(p).services.push(name);
+  }
+  const services = ticked.filter((s) => !s.project).map((s) => ({ name: s.name, fingerprint: s.fingerprint }));
+  $("add-error").textContent = "";
+  const mine = saving = looks;
+  countTicked();
+  const r = await api("POST", "/api/discover/save", { projects: [...projects.values()], services }).catch(lost);
+  if (saving === mine) saving = 0;
+  // Meanwhile the user may have closed the dialog, or opened another list in it.
+  const here = mine === looks && $("add").open;
+  if (!r.saved) {
+    const why = sentence(r.error || "nothing was added");
+    if (!here) return say(false, `Services not added. ${why}`);
+    countTicked();
+    $("add-error").textContent = why;
+    return;
+  }
+  const added = r.saved.flatMap((s) => s.added);
+  const notes = [...r.saved.flatMap((s) => s.notes), ...(r.notes || [])];
+  if (here) $("add").close();
+  toast(!r.error, [`Added ${added.join(", ")}`, ...notes].join("\n"), r.error || "", notes.length > 0 || !here);
+  await refresh();
+  // The button that opened the dialog may have gone with the empty state.
+  if (here && !document.activeElement?.offsetParent) document.querySelector(`[data-act][data-name="${CSS.escape(added[0])}"]`)?.focus();
+};
+
+$("add-find").onclick = () => {
+  const folders = $("add-paths").value.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (folders.length) return openAdd(folders, true);
+  $("add-error").textContent = "Type at least one folder.";
+  $("add-paths").focus();
+};
+$("add-again").onclick = () => {
+  // It hides while looking, and the focus would go with it.
+  $("add-title").focus();
+  look();
+};
+$("add-cancel").onclick = () => $("add").close();
+$("add-form").onsubmit = $("settings-form").onsubmit = (e) => e.preventDefault();
+
+// ---- Settings. The desktop app's menu calls openSettings() too --------------------------
+function openSettings() {
+  settingsSay("");
+  if (!$("settings").open) $("settings").showModal();
+  $("settings-title").focus();
+}
+
+function settingsSay(text, error = "") {
+  $("settings-status").textContent = text;
+  $("settings-error").textContent = error;
+}
+
+$("settings-open").onclick = openSettings;
+$("settings-close").onclick = () => $("settings").close();
+$("tab-config").onclick = async () => {
+  settingsSay("");
+  const r = await api("POST", "/api/open-config", {}).catch(lost);
+  if (r.error) settingsSay("", sentence(r.error));
+  else settingsSay("Opened the folder with the config file.");
+};
+$("reload").onclick = async () => {
+  settingsSay("");
+  const r = await api("POST", "/api/reload").catch(lost);
+  if (r.error) settingsSay("", `Config not reloaded. ${sentence(r.error)}`);
+  else settingsSay(["Config reloaded", ...r.notes].map(sentence).join(" "));
+  await refresh();
+};
+
+// ---- Groups: create, rename, change members, delete ------------------------------
+let grpOld = null; // the group being edited; null for a new one
+
+function openGroup(name) {
+  grpOld = name || null;
+  const members = new Set(name ? snap.groups[name] || [] : [...selected]);
+  $("grp-title").textContent = name ? `Edit group ${name}` : "New group";
+  $("grp-name").value = name || "";
+  $("grp-delete").hidden = !name;
+  $("grp-error").textContent = "";
+  $("grp-members").innerHTML = snap.services.map((s) => `<li><label><input type="checkbox" data-member="${esc(s.name)}" ${members.has(s.name) ? "checked" : ""}> ${esc(s.name)}</label></li>`).join("");
+  $("grp").showModal();
+  $("grp-name").focus();
+}
+
+async function groupChange(path, data, done) {
+  $("grp-save").disabled = $("grp-delete").disabled = true;
+  try {
+    const r = await api("POST", path, data);
+    if (r.saved) {
+      toast(!r.error, [done, ...(r.notes || [])].join("\n"), r.error || "");
+      $("grp").close();
+      await refresh();
+    } else {
+      $("grp-error").textContent = r.error || "not saved";
+    }
+  } catch (e) {
+    $("grp-error").textContent = e.message;
+  } finally {
+    $("grp-save").disabled = $("grp-delete").disabled = false;
+  }
+}
+
+$("grp-form").onsubmit = (e) => {
+  e.preventDefault();
+  const name = $("grp-name").value.trim();
+  const members = [...document.querySelectorAll("#grp-members [data-member]:checked")].map((c) => c.dataset.member);
+  groupChange("/api/group/save", { name, old: grpOld, members }, grpOld ? `Saved group ${name}` : `Created group ${name}`);
+};
+$("grp-delete").onclick = async () => {
+  if (!grpOld || !(await ask(`Delete group ${grpOld}? Its services stay.`, "Delete group"))) return;
+  groupChange("/api/group/delete", { name: grpOld }, `Deleted group ${grpOld}`);
+};
+$("grp-cancel").onclick = () => $("grp").close();
+$("group-new").onclick = $("group-new-2").onclick = () => openGroup(null);
+
+// ---- Edit a service's command, folder, port and environment ------------------------
+let editName = null;
+// The fields as the dialog showed them: Save sends only those changed since, so an edit
+// made to the file meanwhile is kept.
+let editShown = null;
+const envKey = (env) => JSON.stringify(Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+
+async function openEdit(name) {
+  editName = name;
+  $("edit-title").textContent = `Edit ${name}`;
+  $("edit-dir-now").textContent = "";
+  $("edit-error").textContent = "";
+  $("edit-status").textContent = "";
+  $("edit-restart").hidden = true;
+  $("edit-note").textContent = "";
+  // Nothing to save until this service's fields are in.
+  editShown = null;
+  for (const id of ["edit-cmd", "edit-dir", "edit-port", "edit-env"]) {
+    $(id).value = "";
+    $(id).disabled = true;
+  }
+  $("edit-save").hidden = $("edit-save").disabled = true;
+  $("edit").showModal();
+  const r = await api("GET", `/api/service/${encodeURIComponent(name)}`).catch((e) => ({ error: e.message }));
+  if (editName !== name || !$("edit").open) return; // closed, or another service opened since
+  if (r.error) { $("edit-error").textContent = r.error; return; }
+  const v = r.service;
+  $("edit-note").textContent = v.note || "";
+  $("edit-cmd").value = v.fields.cmd;
+  $("edit-dir").value = v.fields.dir;
+  $("edit-dir-now").textContent = v.editable ? `Now ${v.resolved_dir}. Use a full path, or start it with ~.` : "";
+  $("edit-port").value = v.fields.port ?? "";
+  $("edit-env").value = Object.entries(v.fields.env).map(([k, x]) => `${k}=${x}`).join("\n");
+  editShown = { cmd: v.fields.cmd ?? "", dir: (v.fields.dir ?? "").trim(), port: v.fields.port ?? null, env: v.fields.env ?? {} };
+  for (const id of ["edit-cmd", "edit-dir", "edit-port", "edit-env"]) {
+    $(id).disabled = !v.editable;
+    $(id).closest("label").hidden = !v.editable;
+  }
+  $("edit-save").hidden = !v.editable;
+  $("edit-save").disabled = !v.editable;
+  if (v.editable) $("edit-cmd").focus();
+}
+
+function readEnv() {
+  const env = {};
+  const lines = $("edit-env").value.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const at = line.indexOf("=");
+    if (at <= 0) throw new Error(`environment line ${i + 1}: use KEY=value`);
+    env[line.slice(0, at).trim()] = line.slice(at + 1);
+  }
+  return env;
+}
+
+$("edit-form").onsubmit = async (e) => {
+  e.preventDefault();
+  if ($("edit-save").hidden || $("edit-save").disabled || !editShown) return;
+  $("edit-error").textContent = "";
+  let fields;
+  try {
+    const port = $("edit-port").value.trim();
+    fields = { cmd: $("edit-cmd").value, dir: $("edit-dir").value.trim(), port: port ? Number(port) : null, env: readEnv() };
+  } catch (err) { $("edit-error").textContent = err.message; return; }
+  const was = editShown;
+  for (const k of Object.keys(fields)) {
+    if (k === "env" ? envKey(fields.env) === envKey(was.env) : fields[k] === was[k]) delete fields[k];
+  }
+  if (!Object.keys(fields).length) { $("edit-status").textContent = "Nothing changed."; return; }
+  $("edit-save").disabled = true;
+  try {
+    const r = await api("POST", `/api/service/${encodeURIComponent(editName)}`, fields);
+    if (!r.saved) { $("edit-error").textContent = r.error || "not saved"; return; }
+    editShown = { ...was, ...fields };
+    const notes = [...r.saved.notes, ...(r.notes || [])];
+    if (r.saved.running) {
+      $("edit-status").textContent = `Saved. ${editName} is running: the change applies on its next start.`;
+      $("edit-restart").hidden = false;
+      if (notes.length) toast(true, notes.join("\n"));
+    } else {
+      toast(!r.error, [`Saved ${editName}`, ...notes].join("\n"), r.error || "");
+      $("edit").close();
+    }
+    await refresh();
+  } catch (err) {
+    $("edit-error").textContent = err.message;
+  } finally {
+    $("edit-save").disabled = false;
+  }
+};
+$("edit-restart").onclick = async () => {
+  $("edit").close();
+  await act("restart", editName);
+};
+$("edit-cancel").onclick = () => $("edit").close();
 
 refresh();
 setInterval(refresh, 1500);

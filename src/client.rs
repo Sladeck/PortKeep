@@ -136,6 +136,12 @@ impl Client {
         self.op(&format!("/api/{verb}/{}", escape(name)), max_line).await
     }
 
+    /// `start --all` or `stop --all`.
+    pub async fn all(&self, verb: &str, max_line: usize) -> Result<String, String> {
+        let out = self.op(&format!("/api/{verb}-all"), max_line).await?;
+        Ok(if out.is_empty() { format!("nothing to {verb}") } else { out })
+    }
+
     /// Start the services of the previous session that are not running yet.
     pub async fn restore(&self) -> Result<String, String> {
         let out = self.op("/api/restore", usize::MAX).await?;
@@ -171,6 +177,35 @@ impl Client {
             (_, Some(e)) => Err(e),
             (Some(l), None) => Ok(text::logs(&l, max_line)),
             (None, None) => Err(format!("unexpected reply on 127.0.0.1:{}", self.port)),
+        }
+    }
+
+    /// Reload the running core's config if it runs with `config`, and say what happened.
+    pub async fn reload_if_running(&self, config: &Path) -> String {
+        #[derive(Deserialize)]
+        struct Status {
+            config_path: String,
+        }
+        #[derive(Deserialize)]
+        struct Reload {
+            ok: bool,
+            #[serde(default)]
+            notes: Vec<String>,
+            error: Option<String>,
+        }
+        let status: Status = match self.get("/api/status").await.and_then(|r| self.parse(&r)) {
+            Ok(s) => s,
+            Err(e) if e == NOT_RUNNING => return "PortKeep is not running; it loads them when it starts".into(),
+            Err(e) => return format!("not reloaded: {e}"),
+        };
+        let key = crate::config::file_key;
+        if key(Path::new(&status.config_path)) != key(config) {
+            return format!("not reloaded: PortKeep on port {} uses {}", self.port, status.config_path);
+        }
+        match self.post("/api/reload").await.and_then(|r| self.parse::<Reload>(&r)) {
+            Ok(r) if r.ok => std::iter::once("PortKeep reloaded its config".to_string()).chain(r.notes).collect::<Vec<_>>().join("\n"),
+            Ok(r) => format!("PortKeep did not reload: {}", r.error.unwrap_or_default()),
+            Err(e) => format!("not reloaded: {e}"),
         }
     }
 

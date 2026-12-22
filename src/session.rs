@@ -47,8 +47,14 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// One file per config file, so two configs never share a session.
 pub fn path_for(config: &Path) -> Option<PathBuf> {
+    state_path(config, "session", "json")
+}
+
+/// A file of PortKeep's state folder that belongs to one config file:
+/// `{kind}-{hash of the config's path}.{ext}`.
+pub fn state_path(config: &Path, kind: &str, ext: &str) -> Option<PathBuf> {
     let canon = config.canonicalize().unwrap_or_else(|_| config.to_path_buf());
-    Some(state_dir()?.join(format!("session-{:016x}.json", fnv1a(canon.as_os_str().as_encoded_bytes()))))
+    Some(state_dir()?.join(format!("{kind}-{:016x}.{ext}", fnv1a(canon.as_os_str().as_encoded_bytes()))))
 }
 
 /// A missing file is an empty session; an unreadable one is an error.
@@ -60,24 +66,33 @@ pub fn load(path: &Path) -> Result<SessionFile, String> {
     }
 }
 
-/// Write to a temporary file in the same directory, flush it to disk, then rename
-/// it over the old one: a crash leaves either the old file or the new one.
 pub fn save(path: &Path, data: &SessionFile) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let mut text = serde_json::to_string_pretty(data)?;
+    text.push('\n');
+    write_atomic(path, text.as_bytes())
+}
+
+/// Write to a temporary file in the same directory, flush it to disk, then rename
+/// it over the old one: a crash leaves either the old file or the new one. A symlink
+/// is written through (the link stays), and an existing file keeps its permissions.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
         let mut f = File::create(&tmp)?;
-        f.write_all(serde_json::to_string_pretty(data)?.as_bytes())?;
-        f.write_all(b"\n")?;
+        f.write_all(bytes)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            f.set_permissions(meta.permissions())?;
+        }
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
         // Make the rename itself durable (not possible on Windows, nor needed there).
+        // Best effort: the new file is in place, so this write has happened either way.
         #[cfg(unix)]
-        if let Some(dir) = path.parent() {
-            File::open(dir)?.sync_all()?;
-        }
+        let _ = File::open(dir).and_then(|d| d.sync_all());
         Ok(())
     };
     write().inspect_err(|_| {
@@ -179,6 +194,11 @@ impl Session {
             Err(std::fs::TryLockError::WouldBlock) => Err(LockError::Held),
             Err(std::fs::TryLockError::Error(e)) => Err(LockError::Io(e)),
         }
+    }
+
+    /// The session file, when this session is saved.
+    pub fn file_path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     pub fn enabled(&self) -> bool {

@@ -20,7 +20,7 @@ macro_rules! say {
 mod login_path;
 mod tray;
 
-use portkeep::{Caller, OpResult, Server};
+use portkeep::{Caller, OpResult, Picked, Server, System};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +32,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 const WINDOW: &str = "main";
 /// Given by Launch at login: start in the tray, without the window.
 const HIDDEN: &str = "--hidden";
+/// Id of the app menu's Settings item.
+#[cfg(target_os = "macos")]
+const SETTINGS: &str = "settings";
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -197,7 +200,8 @@ fn run_app(config: &Path, port: Option<u16>, hidden: bool) -> ExitCode {
 /// Start the core, then the window, the tray and the signal handler. On failure,
 /// say why in a dialog and exit.
 fn start(app: &AppHandle, shared: &Arc<Shared>, config: &Path, port: Option<u16>, hidden: bool) {
-    let server = match tauri::async_runtime::block_on(Server::start(config, port)) {
+    let native = Arc::new(Native { app: app.clone(), shared: shared.clone() });
+    let server = match tauri::async_runtime::block_on(Server::start(config, port, native)) {
         Ok(server) => server,
         Err(e) => return startup_failed(app, shared, e),
     };
@@ -273,12 +277,54 @@ fn show_window(app: &AppHandle, shared: &Shared) {
     }
 }
 
+/// What the web UI asks of this computer, done natively.
+struct Native {
+    app: AppHandle,
+    shared: Arc<Shared>,
+}
+
+impl System for Native {
+    fn pick_folders(&self) -> Picked {
+        // The dialog hangs from the window, which may be hidden: the UI also opens in a browser.
+        show_window(&self.app, &self.shared);
+        let mut dialog = self.app.dialog().file().set_title("Select the folders of your projects");
+        if let Some(window) = self.app.get_webview_window(WINDOW) {
+            dialog = dialog.set_parent(&window);
+        }
+        let (answer, picked) = tokio::sync::oneshot::channel();
+        dialog.pick_folders(move |folders| {
+            let _ = answer.send(folders);
+        });
+        Box::pin(async move {
+            let folders = picked.await.map_err(|_| "the folder dialog closed without an answer")?;
+            folders.unwrap_or_default().into_iter().map(|f| f.into_path().map_err(|e| e.to_string())).collect()
+        })
+    }
+
+    fn reveal(&self, file: &Path) -> Result<(), String> {
+        tauri_plugin_opener::reveal_item_in_dir(file).map_err(|e| format!("cannot open the folder of {}: {e}", file.display()))
+    }
+}
+
+/// Settings, from the app menu: a dialog of the web UI.
+#[cfg(target_os = "macos")]
+fn show_settings(app: &AppHandle, shared: &Shared) {
+    show_window(app, shared);
+    if let Some(window) = app.get_webview_window(WINDOW)
+        && let Err(e) = window.eval("openSettings()")
+    {
+        say!("cannot open the settings: {e}");
+    }
+}
+
 fn on_menu(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
     let core = shared.server.get().map(|s| s.core.clone());
     match id {
         tray::OPEN => show_window(app, shared),
         tray::QUIT => quit(app, shared),
         tray::LOGIN => tray::toggle_login(app, shared),
+        #[cfg(target_os = "macos")]
+        SETTINGS => show_settings(app, shared),
         tray::STOP_ALL => {
             if let Some(core) = core {
                 tauri::async_runtime::spawn(async move { report(&core.stop_all().await) });
@@ -347,6 +393,7 @@ fn app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         version: Some(app.package_info().version.to_string()),
         ..Default::default()
     };
+    let settings = MenuItem::with_id(app, SETTINGS, "Settings…", true, Some("CmdOrCtrl+,"))?;
     let quit = MenuItem::with_id(app, tray::QUIT, "Quit PortKeep", true, Some("CmdOrCtrl+Q"))?;
     Menu::with_items(
         app,
@@ -357,6 +404,8 @@ fn app_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
                 true,
                 &[
                     &Item::about(app, None, Some(about))?,
+                    &Item::separator(app)?,
+                    &settings,
                     &Item::separator(app)?,
                     &Item::hide(app, None)?,
                     &Item::hide_others(app, None)?,
