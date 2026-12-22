@@ -1,9 +1,12 @@
-//! Local HTTP API and the web UI. Bound to loopback only; requests from other
-//! origins or with a foreign Host header are refused.
+//! What PortKeep answers, and to whom. The CLI and the MCP server use a small HTTP API on
+//! loopback ([`router`]), which refuses other origins and foreign Host headers. The desktop
+//! app's window has its page and everything it asks for from [`Ui`], in the same process:
+//! none of that is on the network, so no browser can open it.
 
 use crate::config_edit::Change;
 use crate::core::{Caller, Core};
 use crate::system::System;
+use axum::body::Body;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -16,6 +19,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tower::ServiceExt;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 
@@ -31,19 +35,14 @@ fn caller(headers: &HeaderMap) -> Caller {
     if headers.contains_key(AGENT_HEADER) { Caller::Agent } else { Caller::User }
 }
 
-pub fn router(core: Arc<Core>, port: u16, system: Arc<dyn System>) -> Router {
-    routes(core, port, system, Duration::from_secs(20))
+/// What the CLI and the MCP server use, on the loopback port.
+pub fn router(core: Arc<Core>, port: u16) -> Router {
+    shared(core).layer(middleware::from_fn_with_state(port, guard))
 }
 
-/// `wait`: how long one request waits for the folder dialog.
-fn routes(core: Arc<Core>, port: u16, system: Arc<dyn System>, wait: Duration) -> Router {
-    let host = Host { core: core.clone(), system, dialog: Default::default(), wait };
-    let on_this_computer = Router::new()
-        .route("/api/pick-folders", post(pick_folders))
-        .route("/api/open-config", post(open_config))
-        .with_state(Arc::new(host));
+/// The endpoints both have: the CLI's, and the window's.
+fn shared(core: Arc<Core>) -> Router {
     Router::new()
-        .route("/", get(index))
         .route("/api/status", get(status))
         .route("/api/start/{name}", post(start))
         .route("/api/stop/{name}", post(stop))
@@ -51,20 +50,52 @@ fn routes(core: Arc<Core>, port: u16, system: Arc<dyn System>, wait: Duration) -
         .route("/api/logs/{name}", get(logs))
         .route("/api/reload", post(reload))
         .route("/api/restore", post(restore))
-        .route("/api/restore/dismiss", post(dismiss))
-        .route("/api/discover", post(discover))
-        .route("/api/discover/save", post(discover_save))
-        .route("/api/start-many", post(start_many))
-        .route("/api/stop-many", post(stop_many))
         .route("/api/start-all", post(start_all))
         .route("/api/stop-all", post(stop_all))
-        .route("/api/favourite/{name}", post(favourite))
-        .route("/api/group/save", post(group_save))
-        .route("/api/group/delete", post(group_delete))
-        .route("/api/service/{name}", get(service_view).post(service_edit))
         .with_state(core)
-        .merge(on_this_computer)
-        .layer(middleware::from_fn_with_state(port, guard))
+}
+
+/// The app window's page and the requests it makes.
+pub struct Ui {
+    router: Router,
+}
+
+impl Ui {
+    pub(crate) fn new(core: Arc<Core>, system: Arc<dyn System>) -> Ui {
+        Ui::waiting(core, system, Duration::from_secs(20))
+    }
+
+    /// `wait`: how long one request waits for the folder dialog.
+    fn waiting(core: Arc<Core>, system: Arc<dyn System>, wait: Duration) -> Ui {
+        let host = Host { core: core.clone(), system, dialog: Default::default(), wait };
+        let on_this_computer = Router::new()
+            .route("/api/pick-folders", post(pick_folders))
+            .route("/api/open-config", post(open_config))
+            .with_state(Arc::new(host));
+        let router = Router::new()
+            .route("/", get(index))
+            .route("/api/restore/dismiss", post(dismiss))
+            .route("/api/discover", post(discover))
+            .route("/api/discover/save", post(discover_save))
+            .route("/api/start-many", post(start_many))
+            .route("/api/stop-many", post(stop_many))
+            .route("/api/favourite/{name}", post(favourite))
+            .route("/api/group/save", post(group_save))
+            .route("/api/group/delete", post(group_delete))
+            .route("/api/service/{name}", get(service_view).post(service_edit))
+            .with_state(core.clone())
+            .merge(on_this_computer)
+            .merge(shared(core));
+        Ui { router }
+    }
+
+    /// Answer one request of the page. Only its path and query count, not its scheme or host.
+    pub async fn answer(&self, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
+        let Ok(res) = self.router.clone().oneshot(req.map(Body::from)).await;
+        let (head, body) = res.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+        Response::from_parts(head, body.to_vec())
+    }
 }
 
 type Dialog = tokio::task::JoinHandle<Result<Vec<PathBuf>, String>>;
@@ -152,22 +183,16 @@ struct Names {
     names: Vec<String>,
 }
 
-/// Several services and groups at once, in dependency order, through the core: the web
-/// UI's multi-select. A failure skips only what depends on it.
-async fn start_many(State(core): State<Arc<Core>>, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
-    if let Some(r) = agents_refused(&headers, "starting several services at once") {
-        return r;
-    }
+/// Several services and groups at once, in dependency order, through the core: the app's
+/// multi-select. A failure skips only what depends on it.
+async fn start_many(State(core): State<Arc<Core>>, bytes: axum::body::Bytes) -> Response {
     match body::<Names>(&bytes) {
         Ok(req) => detached(async move { core.start_many_as(&req.names, Caller::User).await }).await,
         Err(r) => r,
     }
 }
 
-async fn stop_many(State(core): State<Arc<Core>>, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
-    if let Some(r) = agents_refused(&headers, "stopping several services at once") {
-        return r;
-    }
+async fn stop_many(State(core): State<Arc<Core>>, bytes: axum::body::Bytes) -> Response {
     match body::<Names>(&bytes) {
         Ok(req) => detached(async move { core.stop_many_as(&req.names, Caller::User).await }).await,
         Err(r) => r,
@@ -194,10 +219,7 @@ struct Star {
 }
 
 /// Star or unstar a service. Kept in PortKeep's state folder, not in the config.
-async fn favourite(State(core): State<Arc<Core>>, headers: HeaderMap, Path(name): Path<String>, bytes: axum::body::Bytes) -> Response {
-    if let Some(r) = agents_refused(&headers, "favourites") {
-        return r;
-    }
+async fn favourite(State(core): State<Arc<Core>>, Path(name): Path<String>, bytes: axum::body::Bytes) -> Response {
     let req: Star = match body(&bytes) {
         Ok(r) => r,
         Err(r) => return r,
@@ -222,7 +244,7 @@ struct GroupName {
     name: String,
 }
 
-/// A change to the config made with the web UI, then a reload. Config errors (the
+/// A change to the config made in the app, then a reload. Config errors (the
 /// change itself, or one already there) come back as 422 with the reason.
 async fn config_change<T, F>(core: Arc<Core>, f: F) -> Response
 where
@@ -238,10 +260,7 @@ where
 }
 
 /// Create, rename or change the members of a group.
-async fn group_save(State(core): State<Arc<Core>>, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
-    if let Some(r) = agents_refused(&headers, "changing groups") {
-        return r;
-    }
+async fn group_save(State(core): State<Arc<Core>>, bytes: axum::body::Bytes) -> Response {
     let req: GroupRequest = match body(&bytes) {
         Ok(r) => r,
         Err(r) => return r,
@@ -253,10 +272,7 @@ async fn group_save(State(core): State<Arc<Core>>, headers: HeaderMap, bytes: ax
     .await
 }
 
-async fn group_delete(State(core): State<Arc<Core>>, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
-    if let Some(r) = agents_refused(&headers, "changing groups") {
-        return r;
-    }
+async fn group_delete(State(core): State<Arc<Core>>, bytes: axum::body::Bytes) -> Response {
     let req: GroupName = match body(&bytes) {
         Ok(r) => r,
         Err(r) => return r,
@@ -269,10 +285,7 @@ async fn group_delete(State(core): State<Arc<Core>>, headers: HeaderMap, bytes: 
 }
 
 /// A service's command, folder, port and environment, as its file writes them.
-async fn service_view(State(core): State<Arc<Core>>, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    if let Some(r) = agents_refused(&headers, "editing services") {
-        return r;
-    }
+async fn service_view(State(core): State<Arc<Core>>, Path(name): Path<String>) -> Response {
     let main = core.config().path.clone();
     match tokio::task::spawn_blocking(move || crate::config_edit::view_service(&main, &name)).await {
         Ok(Ok(v)) => Json(json!({ "ok": true, "service": v })).into_response(),
@@ -284,10 +297,7 @@ async fn service_view(State(core): State<Arc<Core>>, headers: HeaderMap, Path(na
 /// Change a process service's command, folder, port or environment, in the file that
 /// defines it, then reload. A running service keeps running: the change applies on its
 /// next start, and `running` says a restart would apply it now.
-async fn service_edit(State(core): State<Arc<Core>>, headers: HeaderMap, Path(name): Path<String>, bytes: axum::body::Bytes) -> Response {
-    if let Some(r) = agents_refused(&headers, "editing services") {
-        return r;
-    }
+async fn service_edit(State(core): State<Arc<Core>>, Path(name): Path<String>, bytes: axum::body::Bytes) -> Response {
     let fields: crate::config_edit::ServicePatch = match body(&bytes) {
         Ok(r) => r,
         Err(r) => return r,
@@ -301,8 +311,8 @@ async fn service_edit(State(core): State<Arc<Core>>, headers: HeaderMap, Path(na
     .await
 }
 
-/// Some things are the user's alone: restoring the previous session, and adding
-/// services (agents only ever control services the user configured).
+/// Some things are the user's alone, in the CLI and in the app: restoring the previous
+/// session, and starting or stopping everything.
 fn agents_refused(headers: &HeaderMap, what: &str) -> Option<Response> {
     (caller(headers) == Caller::Agent)
         .then(|| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": format!("{what} is not available to agents") }))).into_response())
@@ -323,10 +333,7 @@ async fn restore(State(core): State<Arc<Core>>, headers: HeaderMap) -> Response 
     }
 }
 
-async fn dismiss(State(core): State<Arc<Core>>, headers: HeaderMap) -> Response {
-    if let Some(r) = agents_refused(&headers, "restore") {
-        return r;
-    }
+async fn dismiss(State(core): State<Arc<Core>>) -> Response {
     Json(json!({ "ok": true, "dismissed": core.dismiss_restore() })).into_response()
 }
 
@@ -367,10 +374,7 @@ struct PickRequest {
 /// Let the user pick folders in the system's dialog. A web view gives up on a request
 /// long before a user is done browsing, so each one waits a little, then says the dialog
 /// is still `open`, and the UI asks `again`.
-async fn pick_folders(State(host): State<Arc<Host>>, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
-    if let Some(r) = agents_refused(&headers, "picking folders") {
-        return r;
-    }
+async fn pick_folders(State(host): State<Arc<Host>>, bytes: axum::body::Bytes) -> Response {
     let req: PickRequest = match body(&bytes) {
         Ok(r) => r,
         Err(r) => return r,
@@ -403,10 +407,7 @@ async fn pick_folders(State(host): State<Arc<Host>>, headers: HeaderMap, bytes: 
 }
 
 /// Show the config file in its folder. Makes the file first if there is none yet.
-async fn open_config(State(host): State<Arc<Host>>, headers: HeaderMap) -> Response {
-    if let Some(r) = agents_refused(&headers, "opening the config folder") {
-        return r;
-    }
+async fn open_config(State(host): State<Arc<Host>>) -> Response {
     let main = host.core.config().path.clone();
     let shown = tokio::task::spawn_blocking(move || {
         crate::config_edit::create_if_missing(&main).map_err(|e| format!("{e:#}"))?;
@@ -468,11 +469,8 @@ struct DiscoverRequest {
 }
 
 /// Look for services to add. Reads only; writes nothing.
-async fn discover(State(core): State<Arc<Core>>, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
+async fn discover(State(core): State<Arc<Core>>, bytes: axum::body::Bytes) -> Response {
     use crate::detect::{discover, running};
-    if let Some(r) = agents_refused(&headers, "adding services") {
-        return r;
-    }
     let req: DiscoverRequest = match body(&bytes) {
         Ok(r) => r,
         Err(r) => return r,
@@ -537,11 +535,8 @@ struct DiscoverSaveRequest {
 
 /// Add what the user ticked in the list, from projects and running servers, in one change
 /// to the config, then reload. See [`crate::detect::running::save_ticked`].
-async fn discover_save(State(core): State<Arc<Core>>, headers: HeaderMap, bytes: axum::body::Bytes) -> Response {
+async fn discover_save(State(core): State<Arc<Core>>, bytes: axum::body::Bytes) -> Response {
     use crate::detect::running::{self, Refused, Ticked};
-    if let Some(r) = agents_refused(&headers, "adding services") {
-        return r;
-    }
     let req: DiscoverSaveRequest = match body(&bytes) {
         Ok(r) => r,
         Err(r) => return r,
@@ -638,8 +633,9 @@ mod tests {
         }
     }
 
-    /// The API on a loopback port of its own, for one test.
+    /// The window's requests, and the API on a loopback port of its own, for one test.
     struct Api {
+        ui: Ui,
         port: u16,
         core: Arc<Core>,
         fake: Arc<Fake>,
@@ -651,41 +647,42 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let fake = Arc::new(Fake::default());
-            let app = routes(core.clone(), port, fake.clone(), Duration::from_millis(100));
+            let ui = Ui::waiting(core.clone(), fake.clone(), Duration::from_millis(100));
+            let app = router(core.clone(), port);
             let server = tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
-            Api { port, core, fake, server }
+            Api { ui, port, core, fake, server }
         }
 
-        /// POST a JSON body as the UI does, or as an agent; the status and the JSON reply.
+        /// POST a JSON body as the window does, or as an agent; the status and the JSON reply.
         async fn post(&self, path: &str, body: &Value, agent: bool) -> (u16, Value) {
-            let body = body.to_string();
-            let agent = if agent { format!("{AGENT_HEADER}: 1\r\n") } else { String::new() };
-            let req = format!(
-                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{CLIENT_HEADER}: 1\r\n{agent}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                self.port,
-                body.len()
-            );
-            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
-            s.write_all(req.as_bytes()).await.unwrap();
-            let mut reply = String::new();
-            s.read_to_string(&mut reply).await.unwrap();
-            let status = reply[9..12].parse().unwrap();
-            let json = reply.split_once("\r\n\r\n").map(|(_, b)| serde_json::from_str(b).unwrap_or(Value::Null)).unwrap();
-            (status, json)
+            self.ask("POST", path, &body.to_string(), agent).await
         }
 
         async fn get(&self, path: &str, agent: bool) -> (u16, Value) {
-            let agent = if agent { format!("{AGENT_HEADER}: 1\r\n") } else { String::new() };
-            let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{agent}Connection: close\r\n\r\n", self.port);
+            self.ask("GET", path, "", agent).await
+        }
+
+        async fn ask(&self, method: &str, path: &str, body: &str, agent: bool) -> (u16, Value) {
+            if agent {
+                let headers = format!("Host: 127.0.0.1:{}\r\n{CLIENT_HEADER}: 1\r\n{AGENT_HEADER}: 1\r\n", self.port);
+                let (code, text) = self.http(method, path, &headers, body).await;
+                return (code, serde_json::from_str(&text).unwrap_or(Value::Null));
+            }
+            let req = Request::builder().method(method).uri(format!("portkeep://localhost{path}")).body(body.as_bytes().to_vec());
+            let res = self.ui.answer(req.unwrap()).await;
+            (res.status().as_u16(), serde_json::from_slice(res.body()).unwrap_or(Value::Null))
+        }
+
+        /// A request to the loopback port, with these header lines; the status and the reply's body.
+        async fn http(&self, method: &str, path: &str, headers: &str, body: &str) -> (u16, String) {
+            let req = format!("{method} {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let mut s = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
             s.write_all(req.as_bytes()).await.unwrap();
             let mut reply = String::new();
             s.read_to_string(&mut reply).await.unwrap();
-            let status = reply[9..12].parse().unwrap();
-            let json = reply.split_once("\r\n\r\n").map(|(_, b)| serde_json::from_str(b).unwrap_or(Value::Null)).unwrap();
-            (status, json)
+            (reply[9..12].parse().unwrap(), reply.split_once("\r\n\r\n").unwrap().1.to_string())
         }
     }
 
@@ -770,34 +767,58 @@ mod tests {
 
     #[tokio::test]
     async fn agents_cannot_use_what_is_the_users_alone() {
-        let main = "[services.web]\ncmd = \"sleep 30\"\n\n[groups]\ng = [\"web\"]\n";
+        let main = "[services.web]\ncmd = \"sleep 30\"\n";
         let sc = Scratch::new("agents-only", &[("config.toml", main)]);
         let api = sc.api().await;
+        for path in ["/api/restore", "/api/start-all", "/api/stop-all"] {
+            let (code, r) = api.post(path, &json!({}), true).await;
+            assert_eq!(code, 403, "{path}: {r}");
+            assert!(r["error"].as_str().unwrap().ends_with("is not available to agents"), "{path}: {r}");
+        }
+        assert!(api.core.managed_pids().is_empty(), "nothing started");
+    }
+
+    /// There is no web app: the page and what only it needs are not on the port, for anyone.
+    #[tokio::test]
+    async fn the_page_and_its_requests_are_the_windows_alone() {
+        let main = "[services.web]\ncmd = \"sleep 30\"\n\n[groups]\ng = [\"web\"]\n";
+        let sc = Scratch::new("window-only", &[("config.toml", main)]);
+        let api = sc.api().await;
+        let browser = format!("Host: 127.0.0.1:{}\r\n{CLIENT_HEADER}: 1\r\n", api.port);
         let names = json!({ "names": ["web"] });
         for (path, body) in [
             ("/api/pick-folders", json!({})),
             ("/api/open-config", json!({})),
-            ("/api/discover", json!({})),
+            ("/api/restore/dismiss", json!({})),
             ("/api/discover", json!({ "folders": [sc.top.display().to_string()] })),
             ("/api/discover/save", json!({ "services": [{ "name": "web", "fingerprint": "x" }] })),
             ("/api/start-many", names.clone()),
             ("/api/stop-many", names.clone()),
-            ("/api/start-all", json!({})),
-            ("/api/stop-all", json!({})),
             ("/api/favourite/web", json!({ "on": true })),
             ("/api/group/save", json!({ "name": "h", "members": ["web"] })),
             ("/api/group/delete", json!({ "name": "g" })),
             ("/api/service/web", json!({ "cmd": "rm -rf ~" })),
         ] {
-            let (code, r) = api.post(path, &body, true).await;
-            assert_eq!(code, 403, "{path}: {r}");
-            assert!(r["error"].as_str().unwrap().ends_with("is not available to agents"), "{path}: {r}");
+            assert_eq!(api.http("POST", path, &browser, &body.to_string()).await.0, 404, "{path}");
         }
-        assert_eq!(api.get("/api/service/web", true).await.0, 403);
+        for path in ["/", "/index.html", "/api/service/web"] {
+            assert_eq!(api.http("GET", path, &browser, "").await.0, 404, "{path}");
+        }
         assert_eq!(sc.read("config.toml"), main, "nothing written");
         assert!(api.core.managed_pids().is_empty(), "nothing started");
         assert!(api.fake.opened() == 0 && api.fake.revealed.lock().unwrap().is_empty(), "nothing opened");
         assert_eq!(api.get("/api/status", false).await.1["favourites"], json!([]));
+
+        // The CLI's part is there, and still refuses other sites.
+        assert_eq!(api.http("GET", "/api/status", &browser, "").await.0, 200);
+        assert_eq!(api.http("GET", "/api/status", "Host: evil.example\r\n", "").await.0, 403);
+        assert_eq!(api.http("GET", "/api/status", &format!("{browser}Origin: https://evil.example\r\n"), "").await.0, 403);
+        assert_eq!(api.http("POST", "/api/stop-all", &format!("Host: 127.0.0.1:{}\r\n", api.port), "").await.0, 403);
+
+        let page = Request::builder().uri("portkeep://localhost/").body(vec![]).unwrap();
+        let page = api.ui.answer(page).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.body().as_slice(), INDEX_HTML.as_bytes());
     }
 
     #[tokio::test]
@@ -1052,7 +1073,7 @@ mod tests {
         assert_eq!(api.post("/api/pick-folders", &click, false).await.1, folders(&[]), "cancelled");
         assert_eq!(api.fake.opened(), 3);
 
-        // No dialog here: the UI asks for typed paths.
+        // No dialog here: the page says why.
         let (code, r) = api.post("/api/pick-folders", &click, false).await;
         assert_eq!((code, r["error"].as_str()), (501, Some("there is no folder dialog here")));
     }

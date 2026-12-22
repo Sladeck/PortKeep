@@ -1,4 +1,4 @@
-//! Favourite services, starred in the web UI. Kept in PortKeep's state folder beside the
+//! Favourite services, starred in the app. Kept in PortKeep's state folder beside the
 //! session, one file per config (`favourites-<hash>.json`), not in the config: a star is
 //! a view setting of this machine's user, and starring never rewrites a file the user
 //! may share.

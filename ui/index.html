@@ -83,6 +83,7 @@
   .toast .x { float: right; border: none; background: none; min-height: 0; padding: 0 0 0 8px; color: var(--muted); }
   .banner { display: flex; align-items: center; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 8px; padding: 10px 12px; margin-top: 4px; }
   .banner[hidden] { display: none; }
+  .banner + .banner { margin-top: 10px; }
   .banner .text { flex: 1; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   dialog { border: 1px solid var(--line); border-radius: 12px; padding: 0; width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 48px); background: var(--panel); color: var(--text); box-shadow: 0 16px 48px rgba(0,0,0,0.25); }
@@ -126,7 +127,6 @@
   .field > span { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .field input, .field textarea { width: 100%; font: inherit; font-family: var(--mono); font-size: 13px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); min-height: 32px; }
   .field textarea { min-height: 80px; resize: vertical; }
-  .field #add-paths { border-color: var(--idle); background: var(--panel); }
   .hint { margin: -6px 0 10px; }
   .tabs { display: flex; gap: 4px; margin: 10px 0 -13px; }
   .tabs [role=tab] { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 6px 10px; }
@@ -149,6 +149,11 @@
   <button id="settings-open">Settings</button>
 </header>
 <main>
+  <div class="banner" id="update" role="region" aria-label="Update" hidden>
+    <span class="text" id="update-text"></span>
+    <button class="primary" id="update-yes">Update and restart</button>
+    <button id="update-later">Later</button>
+  </div>
   <div class="banner" id="restore" role="region" aria-label="Previous session" hidden>
     <span class="text" id="restore-text"></span>
     <button class="primary" id="restore-yes">Restore</button>
@@ -201,7 +206,6 @@
       <p class="sub" id="add-intro"></p>
     </div>
     <div class="body">
-      <label class="field" id="add-type"><span>Project folders, one per line, as full paths or starting with ~</span><textarea id="add-paths" autocomplete="off" spellcheck="false" aria-describedby="add-error"></textarea></label>
       <p id="add-status" role="status"></p>
       <div id="add-result"></div>
     </div>
@@ -210,7 +214,6 @@
       <button type="button" id="add-again">Look again</button>
       <span class="sub"></span>
       <button type="button" id="add-cancel">Cancel</button>
-      <button type="button" class="primary" id="add-find">Find services</button>
       <button type="button" class="primary" id="add-save">Add services</button>
     </div>
   </form>
@@ -231,7 +234,8 @@
       <p class="add-error" id="settings-error" role="alert"></p>
     </div>
     <div class="foot">
-      <span class="sub"></span>
+      <span class="sub" id="version"></span>
+      <button type="button" id="update-check">Check for updates</button>
       <button type="button" id="settings-close">Close</button>
     </div>
   </form>
@@ -292,7 +296,7 @@
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const busy = new Set();
-let snap = null, logName = null, follow = true, lastEvent = null;
+let snap = null, update = null, later = null, logName = null, follow = true, lastEvent = null;
 const selected = new Set();
 let favOnly = false;
 
@@ -396,6 +400,24 @@ function drawRestore() {
   $("restore-yes").hidden = $("restore-no").hidden = restoring;
 }
 
+// A newer release: offered until the user picks Later, then again once there is another one.
+function drawUpdate() {
+  const u = update, name = `PortKeep ${u.version}`;
+  // Containers keep running while PortKeep restarts; processes do not.
+  const stops = snap.services.filter((s) => s.kind === "process" && (s.state === "running" || s.state === "starting")).length;
+  $("update").hidden = !u.version || (!u.step && later === u.version);
+  $("update-text").textContent = u.step === "downloading" ? `Downloading ${name}…${u.percent == null ? "" : ` ${u.percent}%`}`
+    : u.step === "installing" ? `Installing ${name}…`
+    : u.step === "restarting" ? `${name} is installed. Restarting…`
+    : u.error ? `${name} was not installed. ${sentence(u.error)}`
+    : `${name} is available. You have ${u.current}.${stops ? ` Updating stops ${count(stops, "running service")}.` : ""}`;
+  $("update-yes").textContent = u.error ? "Try again" : "Update and restart";
+  $("update-yes").hidden = $("update-later").hidden = !!u.step;
+  $("version").textContent = `PortKeep ${u.current}${u.on ? "" : ", built from source: it does not update itself"}`;
+  $("update-check").hidden = !u.on;
+  $("update-check").disabled = !!u.step || busy.has("#update-check");
+}
+
 // Budget stops can happen without a click (sampling): toast every line not seen yet.
 function budgetToasts() {
   const ev = (snap.memory && snap.memory.events) || [];
@@ -426,6 +448,7 @@ function memCell(s) {
 
 function draw() {
   if (!snap) return;
+  drawUpdate();
   drawRestore();
   drawMemory();
   const byName = Object.fromEntries(snap.services.map((s) => [s.name, s]));
@@ -592,7 +615,10 @@ $("stop-all").onclick = () => {
 $("fav-only").onchange = (e) => { favOnly = e.target.checked; render(); };
 
 async function refresh() {
-  try { snap = await api("GET", "/api/status"); render(); budgetToasts(); $("down").textContent = ""; }
+  try {
+    [snap, update] = await Promise.all([api("GET", "/api/status"), api("GET", "/api/update")]);
+    render(); budgetToasts(); $("down").textContent = "";
+  }
   catch { $("down").textContent = "PortKeep core is not reachable"; }
 }
 
@@ -645,9 +671,26 @@ $("restore-no").onclick = async () => {
   await api("POST", "/api/restore/dismiss").catch(() => null);
   await refresh();
 };
+$("update-yes").onclick = async () => {
+  const r = await api("POST", "/api/update/install").catch(lost);
+  if (r.error && !r.version) toast(false, sentence(r.error));
+  await refresh();
+};
+$("update-later").onclick = () => { later = update.version; render(); };
+$("update-check").onclick = async () => {
+  settingsSay("Checking for updates…");
+  busy.add("#update-check"); render();
+  const r = await api("POST", "/api/update/check").catch(lost);
+  busy.delete("#update-check");
+  // Asked for, so offered again even after Later.
+  later = null;
+  await refresh();
+  if (r.error && !r.version) settingsSay("", `Could not check for updates. ${sentence(r.error)}`);
+  else settingsSay(r.version ? `PortKeep ${r.version} is available. Close Settings to update.` : "PortKeep is up to date.");
+  $("update-check").focus();
+};
 // ---- Add services: in folders the user selects, or found by PortKeep itself -----------
 let places = null;   // the folders to look in; null: the usual ones, and what runs now
-let typed = false;   // they were typed, for want of a folder dialog
 let rows = [];       // the services listed, in the order shown
 let looks = 0;       // an answer to an earlier look is dropped
 let picking = false; // the system's folder dialog is open
@@ -668,8 +711,7 @@ async function selectFolders() {
   while (r.open) r = await wait(true);
   picking = false;
   if ($("add-error").textContent === PICKING) $("add-error").textContent = "";
-  if (r.lost) say(false, sentence(r.error));
-  else if (r.error) typeFolders(r.error);
+  if (r.error) say(false, sentence(r.error));
   else if (r.folders.length) openAdd(r.folders);
 }
 
@@ -679,11 +721,9 @@ function say(ok, text) {
   else toast(ok, text);
 }
 
-// What the dialog shows: "type" (the folders field), "look", "list" or "none".
+// What the dialog shows: "look", "list" or "none".
 function addView(view) {
-  $("add-type").hidden = $("add-find").hidden = view !== "type";
-  $("add-result").hidden = view === "type" || view === "look";
-  $("add-again").hidden = view === "type" || view === "look";
+  $("add-result").hidden = $("add-again").hidden = view === "look";
   $("add-save").hidden = view !== "list";
 }
 
@@ -694,16 +734,8 @@ function showAdd(intro) {
   $("add-title").focus();
 }
 
-function typeFolders(why) {
-  looks++;
-  showAdd(`${sentence(why)} Type the folders of your projects instead.`);
-  addView("type");
-  $("add-paths").focus();
-}
-
-function openAdd(folders, byHand = false) {
+function openAdd(folders) {
   places = folders;
-  typed = byHand;
   rows = [];
   showAdd("Nothing is saved until you select Add.");
   look();
@@ -721,8 +753,7 @@ async function look() {
   if (r.error) {
     $("add-status").textContent = $("add-result").textContent = "";
     $("add-error").textContent = sentence(r.error);
-    addView(typed ? "type" : "none");
-    if (typed) $("add-paths").focus();
+    addView("none");
     return;
   }
   rows = foundRows(r, before);
@@ -849,12 +880,6 @@ $("add-save").onclick = async () => {
   if (here && !document.activeElement?.offsetParent) document.querySelector(`[data-act][data-name="${CSS.escape(added[0])}"]`)?.focus();
 };
 
-$("add-find").onclick = () => {
-  const folders = $("add-paths").value.split("\n").map((l) => l.trim()).filter(Boolean);
-  if (folders.length) return openAdd(folders, true);
-  $("add-error").textContent = "Type at least one folder.";
-  $("add-paths").focus();
-};
 $("add-again").onclick = () => {
   // It hides while looking, and the focus would go with it.
   $("add-title").focus();

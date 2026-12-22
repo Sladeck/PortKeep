@@ -1,4 +1,4 @@
-//! PortKeep: the core, its API and web UI, the CLI and the MCP server.
+//! PortKeep: the core, its API, the page of the app's window, the CLI and the MCP server.
 //! `src/main.rs` (the `portkeep` binary) and the desktop app (`desktop/`) are
 //! thin wrappers around [`parse`], [`run`] and [`Server`].
 
@@ -34,6 +34,7 @@ mod session;
 mod system;
 mod text;
 
+pub use api::Ui;
 pub use core::{Caller, Core, OpResult, Snapshot, State};
 pub use system::{Picked, System};
 
@@ -46,7 +47,7 @@ const USAGE: &str = "\
 PortKeep: start, stop and watch your local dev servers.
 
 Usage:
-  portkeep [serve]                 Run the core and web UI
+  portkeep [serve]                 Run without the app, for the CLI and AI agents; it has no window
   portkeep status [NAME]           One line per service (all, or a service or group)
   portkeep start NAME              Start a service or group and what it needs; waits until ready
   portkeep start --all             Start every service, in dependency order
@@ -284,7 +285,7 @@ async fn discover_cmd(args: &Args) -> ExitCode {
             let dir = i.dir.as_deref().map(|d| format!("  in {d}")).unwrap_or_default();
             out!("  {}  {}{port}{dir}", i.name, i.what);
         }
-        out!("Add them with Auto-discover in the app or web UI, or copy their TOML from `portkeep discover --json`.");
+        out!("Add them with Auto-discover in the app, or copy their TOML from `portkeep discover --json`.");
     }
     for i in running.items.iter().filter(|i| i.existing.is_some()) {
         out!("  ({} runs outside PortKeep, already configured as {})", i.what, i.existing.as_deref().unwrap_or(""));
@@ -445,7 +446,7 @@ pub async fn run(args: Args) -> ExitCode {
     }
 }
 
-/// A running core with its API and web UI on loopback.
+/// A running core with its API on loopback.
 pub struct Server {
     pub core: Arc<Core>,
     pub port: u16,
@@ -458,7 +459,7 @@ impl Server {
     /// serve the API. Fails, with a message fit to show as is, when the config is
     /// invalid, the port is taken, or another PortKeep already runs with this
     /// config. Must be called inside a Tokio runtime.
-    pub async fn start(config: &Path, port: Option<u16>, system: Arc<dyn System>) -> Result<Server, String> {
+    pub async fn start(config: &Path, port: Option<u16>) -> Result<Server, String> {
         let cfg = load(config)?;
         let port = port.unwrap_or(cfg.settings.api_port);
         let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
@@ -476,31 +477,36 @@ impl Server {
         let core = Core::with_session(cfg, session);
         let launch = core.launch().await;
         core.spawn_monitor();
-        out!("PortKeep running at http://127.0.0.1:{port}  (config: {})", config.display());
+        out!("PortKeep running on 127.0.0.1:{port}  (config: {})", config.display());
         report_launch(&core, launch);
 
-        let app = api::router(core.clone(), port, system);
+        let app = api::router(core.clone(), port);
         let api = tokio::spawn(async move { axum::serve(listener, app).await });
         Ok(Server { core, port, config: config.to_path_buf(), api })
     }
 
-    /// The web UI.
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.port)
+    /// What the app's window shows and asks. `system` does its part natively.
+    pub fn ui(&self, system: Arc<dyn System>) -> Ui {
+        Ui::new(self.core.clone(), system)
     }
 
     /// Stop serving and stop every process the core started; Docker containers
-    /// are left running. The one way PortKeep quits, whatever asked for it.
+    /// are left running. The one way PortKeep quits, whatever asked for it. The port and
+    /// the config are free afterwards: after an update, the next PortKeep may start before
+    /// this process is gone.
     pub async fn shutdown(&self) {
         // No graceful drain: a blocking start could hold the exit for minutes.
         // In-flight operations notice the shutdown flag and back out.
         self.api.abort();
+        while !self.api.is_finished() {
+            tokio::task::yield_now().await;
+        }
         self.core.shutdown().await;
     }
 }
 
 async fn serve(args: Args) -> ExitCode {
-    let mut server = match Server::start(&args.config, args.port, Arc::new(system::Tools)).await {
+    let mut server = match Server::start(&args.config, args.port).await {
         Ok(s) => s,
         Err(e) => {
             say!("error: {e}");
@@ -554,7 +560,7 @@ fn report_launch(core: &std::sync::Arc<core::Core>, launch: core::Launch) {
                 }
             });
         }
-        config::Restore::Ask => out!("previous session: {list}. Restore it from the web UI or with: portkeep restore"),
+        config::Restore::Ask => out!("previous session: {list}. Restore it from the app or with: portkeep restore"),
         config::Restore::Never => {}
     }
 }

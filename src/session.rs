@@ -133,8 +133,8 @@ pub async fn started_at(_pid: u32) -> Option<String> {
 /// The live session of one core.
 pub struct Session {
     path: Option<PathBuf>,
-    /// Held for the life of the core, so two cores never share a session file.
-    _lock: Option<File>,
+    /// Held until the core has shut down, so two cores never share a session file.
+    lock: Mutex<Option<File>>,
     data: Mutex<SessionFile>,
     /// Saved services offered for restore and not yet started, stopped or dismissed.
     offer: Mutex<Vec<String>>,
@@ -147,7 +147,7 @@ impl Session {
     pub fn none() -> Session {
         Session {
             path: None,
-            _lock: None,
+            lock: Mutex::default(),
             data: Mutex::default(),
             offer: Mutex::default(),
             restoring: AtomicBool::new(false),
@@ -180,7 +180,7 @@ impl Session {
             SessionFile::default()
         });
         data.config = config.display().to_string();
-        Ok(Session { path: Some(path.to_path_buf()), _lock: Some(lock), data: Mutex::new(data), ..Session::none() })
+        Ok(Session { path: Some(path.to_path_buf()), lock: Mutex::new(Some(lock)), data: Mutex::new(data), ..Session::none() })
     }
 
     fn lock(path: &Path) -> Result<File, LockError> {
@@ -219,12 +219,21 @@ impl Session {
             return;
         }
         let Some(path) = &self.path else { return };
+        if self.lock.lock().unwrap().is_none() {
+            return;
+        }
         // Written under the lock, so writes land in the order the changes were made.
         if let Err(e) = save(path, &data)
             && !self.warned.swap(true, Ordering::Relaxed)
         {
             say!("warning: cannot save the session to {}: {e}", path.display());
         }
+    }
+
+    /// Let another PortKeep have the file. This one writes nothing to it from here on.
+    pub fn release(&self) {
+        let _no_write_under_way = self.data.lock().unwrap();
+        *self.lock.lock().unwrap() = None;
     }
 
     /// The user asked for these to run (a start, restart or restore).
@@ -344,8 +353,12 @@ mod tests {
         let first = Session::open_at(&path, Path::new("/c.toml")).unwrap();
         let second = Session::open_at(&path, Path::new("/c.toml"));
         assert!(second.err().unwrap().contains("already running"));
-        drop(first);
-        assert!(Session::open_at(&path, Path::new("/c.toml")).is_ok());
+        first.want(&["db".into()]);
+        first.release();
+        let next = Session::open_at(&path, Path::new("/c.toml")).unwrap();
+        next.want(&["web".into()]);
+        first.unwant(&["db".into()]);
+        assert_eq!(load(&path).unwrap().wanted.into_iter().collect::<Vec<_>>(), ["db", "web"], "the first writes no more");
         std::fs::remove_dir_all(&dir).ok();
     }
 

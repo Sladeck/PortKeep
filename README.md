@@ -3,34 +3,35 @@
 Start, stop and watch local dev servers of any kind (plain processes, Docker
 containers, Compose services) from one place.
 
-Done: core daemon + local web UI (milestone 1), CLI and MCP server for AI
-agents (milestone 2), session restore (milestone 3), memory budget (milestone 4),
-desktop app (milestone 5), adding the services of your projects and the dev
-servers already running, and groups, favourites, batch start and stop and service
-editing in the web UI (milestone 6).
+PortKeep is a desktop app. There is no web app: its window is the only UI, and the
+port it listens on is for the CLI and AI agents.
+
+Done: core and UI (milestone 1), CLI and MCP server for AI agents (milestone 2),
+session restore (milestone 3), memory budget (milestone 4), desktop app (milestone 5),
+adding the services of your projects and the dev servers already running, and groups,
+favourites, batch start and stop and service editing (milestone 6), and updates from
+within the app.
 
 ## Run
 
 ```bash
-cargo run -- --config examples/demo.toml     # demo stack, UI on http://127.0.0.1:17717
-cargo run                                    # your config, UI on http://127.0.0.1:7717
-cargo run -- check                           # validate config, print start order
+cargo run -p portkeep-desktop -- --config examples/demo.toml   # demo stack
+cargo run -p portkeep-desktop                                  # your config
+cargo run -- check                                             # validate config, print start order
 ```
 
 Config path: `--config`, else `$PORTKEEP_CONFIG`, else `~/.config/portkeep/config.toml`
 (`%APPDATA%\portkeep\config.toml` on Windows). A missing file starts with no services:
-add them from the web UI (see [Add services](#add-services)), or write the file by hand.
+add them in the app (see [Add services](#add-services)), or write the file by hand.
 
 The demo's Docker service needs the container once:
 `docker create --name portkeep-demo-cache -p 18080:80 nginx:stable-alpine`.
 
 ## Desktop app
 
-The same core and web UI in a native window (Tauri 2), with a tray icon.
+The core and its UI in a native window (Tauri 2), with a tray icon.
 
 ```bash
-cargo run -p portkeep-desktop -- --config examples/demo.toml   # run it from source
-
 cargo install tauri-cli --version "^2" --locked                # once
 cd desktop && cargo tauri build                                # PortKeep.app and a .dmg in the repo's target/release/bundle/
 ```
@@ -38,15 +39,16 @@ cd desktop && cargo tauri build                                # PortKeep.app an
 The DMG step lays out its Finder window through AppleScript, so macOS asks once
 to let your terminal control Finder. With `CI=true` it skips the layout instead.
 
-- Takes the same options as `portkeep serve` (`--config`, `--port`). Opened
-  without them, it uses the default config.
+- Options: `--config PATH` and `--port N`. Opened without them, it uses the default
+  config and its port.
 - Closing the window keeps PortKeep running in the tray. The tray menu shows how
   many services are running, and has Open PortKeep, Start group, Stop all,
   Launch at login and Quit PortKeep. On macOS the Dock icon also reopens the window.
 - Quit, from the tray, the app menu (Cmd+Q), the Dock or at logout, stops every
   process PortKeep started, like Ctrl-C on `portkeep serve`. SIGINT, SIGTERM and
   SIGHUP do the same, and a second signal exits at once.
-- Links to services open in your browser; the window shows only PortKeep's UI.
+- Links to services open in your browser; the window shows only PortKeep's UI, which the
+  app answers itself: no browser can open it.
 - Select folders opens the system's own folder dialog. Settings is in the window and,
   on macOS, in the app menu (Cmd+,).
 - Launch at login is off by default. Turned on, it adds a LaunchAgent
@@ -66,14 +68,61 @@ to let your terminal control Finder. With `CI=true` it skips the layout instead.
   `portkeep` would, for example
   `claude mcp add portkeep -- /Applications/PortKeep.app/Contents/MacOS/portkeep-desktop mcp`.
   On Windows the app has no console, so use `portkeep.exe` for the CLI there.
-- The builds are not signed or notarized. Distributing the app needs an Apple
-  Developer ID certificate (`APPLE_SIGNING_IDENTITY`) and notarization credentials
-  for `cargo tauri build`; none are set up yet.
 
 The app is its own crate in a Cargo workspace (`desktop/`), not a feature of
 `portkeep`: Tauri needs its own `build.rs`, `tauri.conf.json` and icons, and
 `cargo build` and `cargo test` at the root never build Tauri. Test the app with
 `cargo test -p portkeep-desktop`.
+
+`portkeep serve` runs the core without the app, for the CLI and AI agents: it has no
+window and no UI.
+
+## Updates
+
+The app looks for a newer release shortly after launch and every six hours. When there is
+one, a banner says so, with **Update and restart** and **Later** (hidden until the next
+launch, or the next release). **Settings**, then **Check for updates**, looks at once and
+shows the version you have.
+
+- An update is downloaded and its signature checked while your services keep running. Then
+  the app is replaced, stops the processes it started, and opens again. `restore_on_launch`
+  decides whether they start again (see [Session restore](#session-restore)).
+- If anything fails, the version you have stays, and the banner says why.
+- A check is one request to GitHub for `latest.json` of the latest release. It sends
+  nothing about you or your services.
+- macOS cannot replace an app opened from its disk image or straight from Downloads: move
+  it to Applications first.
+- Only release builds update themselves. One built from source says so in Settings.
+
+## Releases
+
+A tag builds the macOS app, for Apple silicon and Intel, into a draft release
+(`.github/workflows/release.yml`). Publishing the draft is what offers it to installed
+apps.
+
+Once, before the first release, make the key pair that signs updates:
+
+```bash
+npx @tauri-apps/cli@2.13.1 signer generate -w ~/.tauri/portkeep.key
+```
+
+- Put the content of `portkeep.key.pub` in `desktop/tauri.release.conf.json`, as
+  `plugins.updater.pubkey`, and commit it.
+- Add the content of `portkeep.key` and its password to the repository's Actions secrets, as
+  `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+- Keep a backup of both. Installed apps accept only updates signed with this key: without
+  it, their users have to install the next version by hand.
+
+Then, for each release:
+
+1. Set the version in `desktop/Cargo.toml` and `Cargo.toml`, run `cargo check --workspace`
+   to update `Cargo.lock`, and commit.
+2. Tag that commit with the version, like `v0.2.0`, and push the tag to GitHub.
+3. Try the app in the draft release, then publish it. Not as a pre-release: installed apps
+   only see the latest full release.
+
+The app is not signed with an Apple Developer ID or notarized, so macOS warns at the first
+opening of a downloaded copy: allow it in System Settings, Privacy & Security.
 
 ## CLI
 
@@ -99,8 +148,7 @@ prints the reason and the service's last log lines.
 ## AI agents (MCP)
 
 `portkeep mcp` is an MCP server on stdio with five tools: `status`, `start`,
-`stop`, `restart`, `logs`. It needs the core running (`portkeep serve` or the
-desktop app).
+`stop`, `restart`, `logs`. It needs PortKeep running: the app, or `portkeep serve`.
 
 ```bash
 claude mcp add portkeep -- /path/to/portkeep mcp
@@ -110,7 +158,7 @@ claude mcp add portkeep -- /path/to/portkeep mcp
 - `logs` returns 20 lines by default (at most 200, lines cut at 300 characters).
 - Only configured services can be controlled; there is no exec tool. Agents
   cannot add, edit or group services, star them, or start or stop several at
-  once: those API endpoints refuse the MCP server (see [API](#api)).
+  once: the MCP server has no way to ask for that (see [API](#api)).
 - Services with `ai = false` are invisible to agents. Starting a visible service
   still starts the hidden services it needs, without naming them. This keeps a
   service out of an agent's way; it is not a security boundary (an agent with a
@@ -161,7 +209,7 @@ ready is stopped and reported with its last 10 log lines.
 
 Unknown keys are rejected, so typos fail loudly.
 
-The web UI does not show this file. **Settings**, then **Config**, opens the folder it
+The app does not show this file. **Settings**, then **Config**, opens the folder it
 is in with the file selected (and makes the file, with an example in comments, if there
 is none yet); **Reload config** there loads what you changed. Every service PortKeep adds
 has a comment above it with its folder and what runs there:
@@ -174,11 +222,10 @@ dir = "~/code/shop/web"
 
 ## Add services
 
-The web UI has two buttons, on the empty page and above the list:
+The app has two buttons, in the empty window and above the list:
 
 - **Select folders** opens the system's folder dialog, where you can select several
-  folders at once, and finds the services in them. Where there is no such dialog
-  (`portkeep serve` on Linux and Windows), the page asks for the paths instead.
+  folders at once, and finds the services in them.
 - **Auto-discover** looks in the folders where you keep code, and at the dev servers and
   containers running now outside PortKeep.
 
@@ -241,7 +288,7 @@ What it fills in:
   `shop-web` after the subfolder or the kind of server; never a name already in the
   config, as a service or a group. Two services or more from one project also get
   a `shop` group, if that name is free; a later save adds its services to that
-  group when the group is in the file saved to. In the web UI's list, projects whose
+  group when the group is in the file saved to. In the app's list, projects whose
   folders have the same name take their parent folder's too: `acme-web`, `beta-web`.
 
 Each guess carries a `# check:` comment that says where it came from or what it
@@ -252,7 +299,7 @@ one is left unticked: keep one.
 
 ### Saving
 
-- From the web UI, services go to your main config, with full paths. If your config
+- From the app, services go to your main config, with full paths. If your config
   already includes the project's `portkeep.toml`, they are appended to that file instead.
 - `portkeep detect --write` adds every service ticked by default. They go to
   `portkeep.toml` in the project folder, and its path is added to `include` in your
@@ -275,8 +322,8 @@ one is left unticked: keep one.
 - One change to the config at a time, also between PortKeep processes (a lock file
   in the state folder).
 - A running PortKeep on that config reloads it; nothing needs a restart.
-- Agents cannot add services: the endpoints for it refuse requests from the MCP server,
-  which keeps its five tools.
+- Agents cannot add services: that is only in the app and the CLI, and the MCP server
+  keeps its five tools.
 
 ### Where it looks
 
@@ -332,9 +379,9 @@ And for what runs outside PortKeep:
 
 `portkeep discover` prints each project with the `portkeep detect PATH --write`
 command that adds it, and what runs outside PortKeep; running ones are added from
-the web UI (their TOML is in `portkeep discover --json`).
+the app (their TOML is in `portkeep discover --json`).
 
-## Web UI
+## In the app
 
 Besides Start, Stop, Restart and Logs on each service:
 
@@ -355,7 +402,7 @@ Besides Start, Stop, Restart and Logs on each service:
   order, with what they need; a failure skips only what needs the failed service,
   and each result shows as for a single start.
 - **Start all** starts every service in dependency order; **Stop all** stops
-  everything running, like Stop all in the desktop app's tray. Both ask first when
+  everything running, like Stop all in the tray. Both ask first when
   more than three services would be affected. The CLI has `portkeep start --all`
   and `portkeep stop --all`.
 - With a memory budget, Start selected and Start all count as one start, like a
@@ -395,9 +442,9 @@ Besides Start, Stop, Restart and Logs on each service:
 After a quit, reboot or crash, PortKeep can bring back the services that were
 running. `restore_on_launch` decides how:
 
-- `always`: start them at launch, in dependency order, in the background (the UI
+- `always`: start them at launch, in dependency order, in the background (the app
   and API are up at once).
-- `ask`: the web UI shows a banner with Restore and Dismiss; `portkeep status` adds a
+- `ask`: the app shows a banner with Restore and Dismiss; `portkeep status` adds a
   line, and `portkeep restore` accepts it.
 - `never`: nothing is restored and the saved set is forgotten.
 
@@ -406,7 +453,7 @@ Saved services no longer in the config are skipped (and dropped).
 What is saved is what you asked for, not what was observed:
 
 - A start, restart or restore marks the service and everything it needs as wanted,
-  whoever asked (UI, CLI, MCP). A start that fails still counts.
+  whoever asked (app, CLI, MCP). A start that fails still counts.
 - A stop marks it (or the group's members) as no longer wanted; so does Clear on a
   failed service. A service that crashes or exits on its own stays wanted.
 - Quitting PortKeep stops the processes but keeps the set: that is what gets restored.
@@ -458,7 +505,7 @@ nothing is ever stopped for it. MB here means MiB (1 MB = 1024 × 1024 bytes).
 - Only services PortKeep sees as running, starting or stopping count; containers
   of yours outside the config never do.
 
-Shown in the web UI (a Memory column, the total against the budget above the
+Shown in the app (a Memory column, the total against the budget above the
 table, and a hover with when each was last used), in `/api/status`
 (`memory_bytes` and `last_used_secs` per service; `memory: { budget_mb,
 used_bytes, over, events }`), and in `portkeep status` and the MCP `status` tool
@@ -468,7 +515,7 @@ as a short `42 MB` on each running service plus, with a budget, one last line:
 ### Last used
 
 A service counts as used when it is started or restarted (also when already
-running), when its logs are read (web UI, CLI or MCP), and whenever a sample of the
+running), when its logs are read (app, CLI or MCP), and whenever a sample of the
 TCP table (every 2 seconds, `netstat` on macOS, `/proc/net/tcp` on Linux) shows an
 established connection to its port: a browser tab with a dev server's live-reload
 socket open keeps it in use, and so does another service talking to it. PortKeep's
@@ -522,7 +569,7 @@ memory total and the "can't be met" figures an agent sees include hidden service
 ### What it says
 
 Every budget stop is one line, written to PortKeep's output (`memory budget: …`),
-added to a stopped process's own log, and shown by the web UI as a toast (amber,
+added to a stopped process's own log, and shown by the app as a toast (amber,
 also for stops no click caused):
 
 ```text
@@ -532,7 +579,7 @@ stopped demo-static: over the memory budget (12 MB, last used 2h ago)  # after a
 ```
 
 The reply to a start, restart or restore lists those lines before its own, so CLI
-and MCP callers see what was stopped (the web UI leaves them to the toast).
+and MCP callers see what was stopped (the app leaves them to the toast).
 
 ### When it cannot be met
 
@@ -544,7 +591,7 @@ anyway only costs you work. PortKeep says so plainly instead:
   `512 MB budget can't be met: about 700 MB expected, 600 MB of it can't be stopped; nothing was stopped`;
 - a sample logs and toasts it once, when it becomes true, not every 10 seconds:
   `over the 512 MB budget: 700 MB in use, 600 MB of it can't be stopped; nothing was stopped`;
-- while it lasts, the web UI shows it as a banner and `portkeep status` shows it as
+- while it lasts, the app shows it as a banner and `portkeep status` shows it as
   its memory line. It clears when a sample finds the total within budget.
 
 Raise the budget, or take `keep_alive` off something, to resolve it.
@@ -559,7 +606,7 @@ idle). A service you start again is wanted again, as usual.
 
 ## API
 
-Loopback only. Requests with a foreign `Host` or `Origin` are refused, and every
+What the CLI and the MCP server use. Loopback only. Requests with a foreign `Host` or `Origin` are refused, and every
 POST needs an `X-PortKeep: 1` header.
 
 | Method | Path | |
@@ -571,36 +618,27 @@ POST needs an `X-PortKeep: 1` header.
 | GET | `/api/logs/{name}?lines=200&grep=error` | grep is a case-insensitive regex |
 | POST | `/api/reload` | re-read config |
 | POST | `/api/restore` | start the saved services not running yet; blocks until done |
-| POST | `/api/restore/dismiss` | drop the restore offer |
-| POST | `/api/discover` | `{"folders": ["~/code/shop"]}`: the services of these folders; `{}`: those in `discover_roots` and what runs outside PortKeep; writes nothing |
-| POST | `/api/discover/save` | `{"projects": [{"path", "services", "fingerprint", "with_parent", "avoid"}], "services": [{"name", "fingerprint"}]}`: what was chosen of each project, and running ones, as `/api/discover` gave them; all added in one change, then reload |
-| POST | `/api/pick-folders` | open the system's folder dialog: `folders`, empty if cancelled. After 20 s `"open": true`: ask again with `{"again": true}` |
-| POST | `/api/open-config` | show the config file in its folder; makes it if there is none |
-| POST | `/api/start-many` | `{"names": [...]}`, services or groups, in dependency order; blocks until done |
-| POST | `/api/stop-many` | `{"names": [...]}` |
 | POST | `/api/start-all` | every service; blocks until done |
 | POST | `/api/stop-all` | everything running |
-| POST | `/api/favourite/{name}` | `{"on": true}` stars it, `false` unstars it |
-| POST | `/api/group/save` | `{"name", "members", "old"}`: a new group, or the group named `old` changed |
-| POST | `/api/group/delete` | `{"name"}` |
-| GET | `/api/service/{name}` | the file that defines it, and its command, folder, port and environment |
-| POST | `/api/service/{name}` | any of `{"cmd", "dir", "port", "env"}`, the others unchanged (`"port": null` removes it): save, then reload |
+
+The rest of what the app does (adding, editing and grouping services, favourites, several
+at once, updates) is not in this API: the window asks the app for it directly, inside the
+process, so no other program or web page can.
 
 `/api/status` also returns `restore: { offer, restoring }`, `memory: { budget_mb,
 used_bytes, over, events }` and `favourites`. Start, stop, restart and restore
 results carry `budget: true` on memory budget lines.
 
 Requests from the MCP server (they carry an `X-PortKeep-Agent` header) get 403
-from restore, discover, pick-folders, open-config, the batch endpoints (`start-many`, `stop-many`,
-`start-all`, `stop-all`), favourites, groups and service editing: agents keep
-their five tools.
+from `restore`, `start-all` and `stop-all`: agents keep their five tools.
 
 ## Known gaps
 
 - Windows: code paths exist (cmd.exe, CREATE_NEW_PROCESS_GROUP, taskkill /T) but are
   not compiled or tested yet. Children that outlive their parent need a Job Object.
 - Desktop app: tested on macOS only. The Windows and Linux bundles are configured
-  but untested; on Linux the tray needs a desktop with tray support.
+  but untested, and releases do not include them; on Linux the tray needs a desktop with
+  tray support.
 - Processes left by an earlier PortKeep that was killed with SIGKILL are stopped at the
   next launch, not adopted, so they restart (after a short gap) rather than carry on.
   On Windows they are not tracked yet.

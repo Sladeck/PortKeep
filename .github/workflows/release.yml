@@ -1,0 +1,60 @@
+# Push a tag like v0.2.0 to build the macOS app, for Apple silicon and Intel, into a draft
+# release. Installed apps are offered it once you publish the draft. See README, "Releases".
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-26
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the version and the signing key
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "portkeep-desktop").version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but desktop/Cargo.toml says $version"; exit 1
+          fi
+          if [ -z "$(jq -r .plugins.updater.pubkey tauri.release.conf.json)" ] || [ -z "$KEY" ]; then
+            echo "::error::Updates need a signing key: see README, Releases"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          npx --yes @tauri-apps/cli@2.13.1 build --target universal-apple-darwin --config tauri.release.conf.json -- --locked
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          bundle="$GITHUB_WORKSPACE/target/universal-apple-darwin/release/bundle"
+          cp "$bundle"/dmg/*.dmg .
+          cp "$bundle/macos/PortKeep.app.tar.gz" .
+          # What installed apps read: the version, and the signed app for each kind of Mac.
+          jq -n --arg version "$VERSION" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/PortKeep.app.tar.gz" \
+            --arg signature "$(cat "$bundle/macos/PortKeep.app.tar.gz.sig")" \
+            '{version: $version, platforms: ({url: $url, signature: $signature} | {"darwin-aarch64": ., "darwin-x86_64": .})}' > latest.json
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
+            --title "PortKeep $VERSION" ./*

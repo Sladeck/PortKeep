@@ -3,7 +3,7 @@
 //! the change before anything is written, and changes are written one at a time, across
 //! PortKeep processes too (the CLI and a running core).
 //!
-//! Used by detection and discovery (adding services and includes), by the web UI's
+//! Used by detection and discovery (adding services and includes), by the app's
 //! group editor, and by its service editor.
 
 use crate::config::{Config, file_key, parse_http_url};
@@ -346,7 +346,7 @@ pub fn remove_group(text: &str, name: &str) -> Result<String> {
 
 // ---- one service's fields ----------------------------------------------------------
 
-/// The fields of a process service the web UI edits, as written in its file.
+/// The fields of a process service the app edits, as written in its file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct ServiceFields {
@@ -497,7 +497,7 @@ pub fn set_service_fields(text: &str, name: &str, f: &ServiceFields) -> Result<(
     Ok((doc.to_string(), notes))
 }
 
-// ---- changes the web UI makes -----------------------------------------------------
+// ---- changes the app makes -----------------------------------------------------
 
 fn loaded(change: &Change) -> Result<Config> {
     change.check().map_err(|e| anyhow!("the config has an error; fix it first: {e:#}"))

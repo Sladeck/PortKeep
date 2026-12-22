@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 const POLL_EVERY: Duration = Duration::from_secs(2);
 /// Memory is sampled less often than state: `docker stats` alone takes two seconds.
 const MEM_EVERY: Duration = Duration::from_secs(10);
-/// Budget lines kept for the web UI to show as toasts.
+/// Budget lines kept for the app to show as toasts.
 const MAX_EVENTS: usize = 50;
 const MAX_PENDING_LINE: usize = 16 * 1024;
 
@@ -69,7 +69,7 @@ pub struct OpResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log_tail: Vec<String>,
     /// A memory budget line (a stop to make room, or why none was possible).
-    /// It is also in the budget events, which is where the web UI shows it.
+    /// It is also in the budget events, which is where the app shows it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub budget: bool,
 }
@@ -315,7 +315,7 @@ impl Core {
         self.state_of(name)
     }
 
-    /// Star or unstar a service, for the web UI.
+    /// Star or unstar a service, for the app.
     pub fn set_favourite(&self, name: &str, on: bool) -> Result<()> {
         if !self.config().services.contains_key(name) {
             bail!("unknown service '{name}'");
@@ -778,6 +778,7 @@ impl Core {
         }
         while set.join_next().await.is_some() {}
         self.session.update(|d| d.processes.retain(|_, p| proc::group_alive(p.pid)));
+        self.session.release();
     }
 
     // ---- start -------------------------------------------------------------
@@ -1279,7 +1280,7 @@ impl Core {
             .collect()
     }
 
-    /// Log a budget line and keep it for the web UI.
+    /// Log a budget line and keep it for the app.
     fn budget_event(&self, line: &str) {
         out!("memory budget: {line}");
         let mut b = self.budget.lock().unwrap();

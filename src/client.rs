@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-pub const NOT_RUNNING: &str = "PortKeep is not running. Start it with: portkeep serve";
+pub const NOT_RUNNING: &str = "PortKeep is not running. Open the PortKeep app";
 
 pub struct Client {
     pub port: u16,
