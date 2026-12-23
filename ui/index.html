@@ -13,22 +13,30 @@
 /* The window's theme decides: the app sets it from Settings, or leaves it to the system. */
 :root {
   color-scheme: light;
-  --list: #E6EDE8; --pane: #F5F9F6; --log: #12291F; --logink: #DDE9E1; --logline: #57786A; --ink: #12291F; --soft: #456153;
-  --line: #B5C7BB; --hover: #D9E4DC; --sel: #C7D8CD; --btn: #D0DED5; --btnh: #BCCDC1; --go: #12291F; --goink: #F3F7F4;
-  --ok: #1C7A48; --bad: #A02E1C; --wait: #744A00; --field: #FBFDFB; --fieldline: #6F8B7B; --focus: #12291F; --raise: #F5F9F6;
+  --frame: #CAEAD7; --list: #FFFFFF; --pane: #CAEAD7; --log: #133122; --logink: #E5F0EA; --logline: #668272; --ink: #12291F; --soft: #4B5B52;
+  --line: #D7E1DB; --hover: #EDF6F1; --sel: #CAEAD7; --btn: #E0EDE5; --btnh: #CADFD3; --go: #1C4732; --goink: #FFFFFF;
+  --ok: #1C7A48; --bad: #A02E1C; --wait: #744A00; --field: #FFFFFF; --fieldline: #71867A; --focus: #12291F; --raise: #FFFFFF;
   --sans: "Familjen Grotesk", "Helvetica Neue", Arial, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --list: #13271F; --pane: #0E1D16; --log: #08130E; --logink: #D6E6DC; --logline: #54786A; --ink: #EAF4EE; --soft: #A8C3B5;
-    --line: #2A4538; --hover: #1B352A; --sel: #26483A; --btn: #26483A; --btnh: #335C4B; --go: #A5E2C0; --goink: #0E1D16;
-    --ok: #74D8A0; --bad: #FFA091; --wait: #EBC76E; --field: #0A1711; --fieldline: #5F8776; --focus: #A5E2C0; --raise: #3A6854;
+    --frame: #191F1B; --list: #191F1B; --pane: #121714; --log: #000000; --logink: #C8CECA; --logline: #545D58; --ink: #E4E9E6; --soft: #A0A9A3;
+    --line: #2D342F; --hover: #232B26; --sel: #293F33; --btn: #2C3530; --btnh: #3B4740; --go: #A5E2C0; --goink: #0C110E;
+    --ok: #74D8A0; --bad: #FFA091; --wait: #EBC76E; --field: #0A0E0C; --fieldline: #656E69; --focus: #A5E2C0; --raise: #42534A;
+  }
+}
+/* In light the list is white and what is open from it is green, with white fields and buttons. */
+@media (prefers-color-scheme: light) {
+  main {
+    --line: #B0D3BF; --hover: #BDE1CC; --sel: #AFDCC2; --btn: #FFFFFF; --btnh: #E4F5EB; --soft: #384F42;
+    --ok: #0F5A31; --bad: #962A18; --wait: #684200; --fieldline: #597565;
   }
 }
 
-html, body { height: 100%; margin: 0; background: var(--list); }
+/* The title bar takes the background of the page. */
+html, body { height: 100%; margin: 0; background: var(--frame); }
 #app { height: 100%; display: flex; overflow: hidden; color: var(--ink); font: 16px/1.3 var(--sans); }
 #app :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 h1, h2, h3, p, dl, dd { margin: 0; }
@@ -67,18 +75,18 @@ strong { font-weight: 600; }
 .sel .btn:not(.go) { background: var(--raise); }
 .sel .btn:not(.go):hover { box-shadow: inset 0 0 0 1.5px var(--ink); }
 .sel .txt:hover { background: var(--raise); }
-.box { width: 17px; height: 17px; box-sizing: border-box; border: 1.5px solid var(--soft); border-radius: 5px; display: grid; place-items: center; color: var(--goink); flex: none; }
+.box { width: 17px; height: 17px; box-sizing: border-box; border: 1.5px solid var(--soft); border-radius: 5px; background: var(--field); display: grid; place-items: center; color: var(--goink); flex: none; }
 .box svg { opacity: 0; }
 [aria-checked=true] .box, [aria-checked=mixed] .box { background: var(--go); border-color: var(--go); }
 [aria-checked=true] .box svg, [aria-checked=mixed] .box svg { opacity: 1; }
 .chk { display: inline-flex; align-items: center; gap: 8px; min-height: 28px; cursor: pointer; }
-.chk input[type=checkbox] { appearance: none; -webkit-appearance: none; width: 17px; height: 17px; margin: 0; box-sizing: border-box; border: 1.5px solid var(--soft); border-radius: 5px; background: none; display: grid; place-items: center; flex: none; cursor: pointer; }
+.chk input[type=checkbox] { appearance: none; -webkit-appearance: none; width: 17px; height: 17px; margin: 0; box-sizing: border-box; border: 1.5px solid var(--soft); border-radius: 5px; background: var(--field); display: grid; place-items: center; flex: none; cursor: pointer; }
 .chk input[type=checkbox]:checked { background: var(--go); border-color: var(--go); }
 .chk input[type=checkbox]:checked::after { content: ""; width: 8px; height: 4px; margin-top: -3px; border: solid var(--goink); border-width: 0 0 2px 2px; transform: rotate(-45deg); }
 .chk input:disabled { opacity: .45; cursor: default; }
 
 /* The list */
-.list { flex: 0 0 400px; min-width: 0; display: flex; flex-direction: column; -webkit-user-select: none; user-select: none; }
+.list { flex: 0 0 400px; min-width: 0; display: flex; flex-direction: column; background: var(--list); -webkit-user-select: none; user-select: none; }
 .one .list { flex: 1 1 0; }
 .head { flex: none; display: flex; align-items: center; gap: 8px; padding: 16px 16px 10px; }
 .head .btn { height: 40px; }
