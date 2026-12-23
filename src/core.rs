@@ -1,6 +1,8 @@
 //! The supervisor: owns service state, starts and stops services, keeps status current.
 
 use crate::config::{Config, DEFAULT_STOP_TIMEOUT, Kind, Restore, Service};
+use crate::config_edit::Edited;
+use crate::listing::Listing;
 use crate::logs::{self, LogBuf};
 use crate::memory::{self, Entry, MIB, Plan};
 use crate::session::{self, Session};
@@ -19,9 +21,16 @@ use tokio::task::JoinSet;
 const POLL_EVERY: Duration = Duration::from_secs(2);
 /// Memory is sampled less often than state: `docker stats` alone takes two seconds.
 const MEM_EVERY: Duration = Duration::from_secs(10);
-/// Budget lines kept for the app to show as toasts.
+/// Memory is also measured this long after a start, for what is shown.
+const MEASURE_AFTER: Duration = Duration::from_secs(1);
+/// Budget lines kept for `/api/status`.
 const MAX_EVENTS: usize = 50;
 const MAX_PENDING_LINE: usize = 16 * 1024;
+/// How long a port of a running service may stay closed before the app says so: a dev
+/// server that reloads itself is back sooner.
+const QUIET_AFTER: Duration = Duration::from_secs(5);
+/// How long who holds a port is remembered before it is looked up again.
+const HOLDER_FOR: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -36,7 +45,15 @@ pub enum State {
 
 #[derive(Default)]
 struct Runtime {
+    /// The service's name now. What outlives a rename (the task that reads a process's
+    /// output, say) holds this rather than the name it began with.
+    name: Arc<Mutex<String>>,
+    /// The definition it was last started with. Before its first start, the one it had
+    /// before the app changed it; `None`: the config's.
+    ran: Option<Service>,
     state: State,
+    /// About to be started, after what it needs.
+    waiting: bool,
     /// Bumped on every start so late events from an old process are ignored.
     generation: u64,
     pid: Option<u32>,
@@ -44,21 +61,50 @@ struct Runtime {
     error: Option<String>,
     note: Option<String>,
     port_open: bool,
+    /// Since when its port is closed although it runs.
+    closed_since: Option<Instant>,
+    /// Stopped to stay within the memory budget, and not started since.
+    freed: Option<Freed>,
     /// Set by an explicit stop, so an exit is not reported as a failure.
     stop_requested: bool,
-    /// Counts stops, so a start still queued behind the start lock can tell it was cancelled.
-    stop_seq: u64,
+    /// That stop is a restart's: a start that it cuts short goes on after it.
+    again: bool,
+    /// Stops under way.
+    stops: u32,
     /// Bumped whenever an operation changes state; a status poll sampled before the
     /// change is discarded instead of overwriting it.
     op_epoch: u64,
     exited: Option<watch::Receiver<bool>>,
     logs: LogBuf,
+    /// The first line of `logs` that its latest start may have written.
+    logs_from: u64,
+    /// It failed because the process ended with an exit code.
+    died: bool,
     /// Bytes at the last memory sample; `None` when not active or not measured.
     mem: Option<u64>,
     /// Last non-zero sample, kept after a stop: the estimate for the next start.
     last_mem: Option<u64>,
     /// Last start, restart, log view, or connection seen on its port.
     last_used: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct Freed {
+    bytes: u64,
+    /// The user has been told, and said so.
+    seen: bool,
+}
+
+impl Runtime {
+    /// The definition that counts now: while it is active, the one it was started with.
+    fn live<'a>(&'a self, svc: &'a Service) -> &'a Service {
+        self.ran.as_ref().filter(|_| is_active(self.state)).unwrap_or(svc)
+    }
+
+    /// Before a look at the service from outside: which one it is, and in which epoch.
+    fn look(&self) -> (Arc<Mutex<String>>, u64) {
+        (self.name.clone(), self.op_epoch)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,9 +115,12 @@ pub struct OpResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub log_tail: Vec<String>,
     /// A memory budget line (a stop to make room, or why none was possible).
-    /// It is also in the budget events, which is where the app shows it.
+    /// It is also in the budget events.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub budget: bool,
+    /// Not stopped with its group: the groups with something still running that use it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_for: Vec<String>,
 }
 
 /// Who is asking. Agents (MCP) never see or control services with `ai = false`.
@@ -116,15 +165,46 @@ fn expand_for(cfg: &Config, name: &str, caller: Caller) -> Result<Vec<String>> {
 }
 
 impl OpResult {
+    fn new(name: &str, ok: bool, line: String) -> Self {
+        OpResult { name: name.into(), ok, line, log_tail: vec![], budget: false, kept_for: vec![] }
+    }
     fn ok(svc: &Service, suffix: &str) -> Self {
         let port = svc.port.map(|p| format!(" :{p}")).unwrap_or_default();
-        OpResult { name: svc.name.clone(), ok: true, line: format!("ok {}{port}{suffix}", svc.name), log_tail: vec![], budget: false }
+        Self::new(&svc.name, true, format!("ok {}{port}{suffix}", svc.name))
     }
     fn failed(name: &str, reason: &str, log_tail: Vec<String>) -> Self {
-        OpResult { name: name.into(), ok: false, line: format!("failed {name}: {reason}"), log_tail, budget: false }
+        OpResult { log_tail, ..Self::new(name, false, format!("failed {name}: {reason}")) }
     }
     fn budget(name: &str, line: String) -> Self {
-        OpResult { name: name.into(), ok: true, line, log_tail: vec![], budget: true }
+        OpResult { budget: true, ..Self::new(name, true, line) }
+    }
+    /// `by`: the groups that keep it, as far as the caller may know them.
+    fn kept(name: &str, by: Vec<String>) -> Self {
+        let line = match by.as_slice() {
+            [] => format!("kept {name}: still in use"),
+            [one] => format!("kept {name}: {one} uses it"),
+            _ => format!("kept {name}: {} use it", by.join(", ")),
+        };
+        OpResult { kept_for: by, ..Self::new(name, true, line) }
+    }
+}
+
+/// Who listens on a port that a stopped service wants.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Holder {
+    /// Empty when it cannot be told.
+    pub name: String,
+    /// It is one of the services here, not another program.
+    pub service: bool,
+}
+
+impl std::fmt::Display for Holder {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match (self.service, self.name.as_str()) {
+            (true, name) => f.write_str(name),
+            (false, "") => f.write_str("another program"),
+            (false, name) => write!(f, "another program ({name})"),
+        }
     }
 }
 
@@ -138,7 +218,23 @@ pub struct ServiceStatus {
     pub pid: Option<u32>,
     pub uptime_secs: Option<u64>,
     pub error: Option<String>,
+    /// The process ended by itself, and its last output names this error.
+    #[serde(default)]
+    pub cause: Option<String>,
     pub note: Option<String>,
+    /// Its port has not answered for a while, although it runs.
+    #[serde(default)]
+    pub quiet: bool,
+    /// It is not running, and something else listens on its port.
+    #[serde(default)]
+    pub held_by: Option<Holder>,
+    /// Its settings have changed since it was last started, or, if it was not started,
+    /// since the app read them: the next start uses them.
+    #[serde(default)]
+    pub changed: bool,
+    /// Stopped to stay within the memory budget, and not started since.
+    #[serde(default)]
+    pub freed: bool,
     pub needs: Vec<String>,
     pub groups: Vec<String>,
     pub keep_alive: bool,
@@ -151,11 +247,21 @@ pub struct ServiceStatus {
     pub last_used_secs: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub config_path: String,
+    /// Goes up each time the config is read again or changed.
+    #[serde(default)]
+    pub revision: u64,
     pub services: Vec<ServiceStatus>,
     pub groups: BTreeMap<String, Vec<String>>,
+    /// What stopping a group would leave running, for the groups that share something.
+    /// Empty for agents.
+    #[serde(default)]
+    pub keeps: BTreeMap<String, Vec<Kept>>,
+    /// The group that each service in more than one is listed under. Empty for agents.
+    #[serde(default)]
+    pub listed: BTreeMap<String, String>,
     /// Empty for agents: restoring is the user's call.
     #[serde(default)]
     pub restore: RestoreStatus,
@@ -166,6 +272,13 @@ pub struct Snapshot {
     pub favourites: Vec<String>,
 }
 
+/// A service that stays up when its group is stopped, and the groups it is kept for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    pub name: String,
+    pub by: Vec<String>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct MemoryStatus {
     pub budget_mb: Option<u64>,
@@ -174,6 +287,12 @@ pub struct MemoryStatus {
     /// Set while the budget cannot be met even after stopping everything allowed.
     #[serde(default)]
     pub over: Option<String>,
+    /// What was stopped to stay within the budget, until the user has seen it or started
+    /// it again. Empty for agents.
+    #[serde(default)]
+    pub freed: Vec<String>,
+    #[serde(default)]
+    pub freed_bytes: u64,
     /// Recent budget lines, oldest first. Empty for agents.
     #[serde(default)]
     pub events: Vec<BudgetEvent>,
@@ -216,8 +335,18 @@ pub struct Launch {
     pub leftovers: Vec<String>,
 }
 
+/// What reading the config again did.
+#[derive(Debug, Default)]
+pub struct Reloaded {
+    /// One line each, for the user.
+    pub notes: Vec<String>,
+    /// Services whose process was stopped, because they are not in the config any more.
+    pub stopped: Vec<String>,
+}
+
 pub struct Core {
-    cfg: RwLock<Arc<Config>>,
+    /// The config, and which one it is, by which the page sees that there is a new one.
+    cfg: RwLock<(Arc<Config>, u64)>,
     rt: Mutex<HashMap<String, Runtime>>,
     starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     shutting_down: AtomicBool,
@@ -225,22 +354,45 @@ pub struct Core {
     /// Held while planning and carrying out budget stops, so two plans never overlap.
     budget_lock: tokio::sync::Mutex<()>,
     budget: Mutex<Budget>,
+    /// Held to read while an operation looks up its services and claims them, and to write
+    /// during a rename: which so finds all that is under way, and what comes meanwhile
+    /// finds the new names.
+    names: tokio::sync::RwLock<()>,
+    /// Held from reading the config until it is in place, so that what is read last stays.
+    loading: tokio::sync::Mutex<()>,
     /// Services in a start or restore under way, with how many starts hold them.
     in_flight: Mutex<HashMap<String, usize>>,
+    /// Services in a stop under way, also those whose turn is yet to come.
+    stopping: Mutex<HashMap<String, usize>>,
     /// Set once the connection table has been read: before that, every service looks unused.
     traffic_seen: AtomicBool,
-    favourites: crate::favourites::Favourites,
+    /// A service was started: measure memory again soon.
+    measure: tokio::sync::Notify,
+    listing: Listing,
+    /// Who holds a port that a service wants, and when that was looked up.
+    holders: Mutex<HashMap<u16, (Holder, Instant)>>,
 }
 
-/// Marks services as part of a start in progress until dropped.
+/// Marks services as part of a start, or a stop, in progress until dropped. None of them is
+/// renamed before that.
 struct Flight<'a> {
-    core: &'a Core,
+    of: &'a Mutex<HashMap<String, usize>>,
     names: Vec<String>,
+}
+
+impl<'a> Flight<'a> {
+    fn new(of: &'a Mutex<HashMap<String, usize>>, names: &[String]) -> Self {
+        let mut m = of.lock().unwrap();
+        for n in names {
+            *m.entry(n.clone()).or_default() += 1;
+        }
+        Flight { of, names: names.to_vec() }
+    }
 }
 
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
-        let mut m = self.core.in_flight.lock().unwrap();
+        let mut m = self.of.lock().unwrap();
         for n in &self.names {
             if let Some(c) = m.get_mut(n) {
                 *c -= 1;
@@ -252,8 +404,48 @@ impl Drop for Flight<'_> {
     }
 }
 
+/// Services that wait for their turn to start.
+struct Queue<'a> {
+    core: &'a Core,
+    names: &'a [String],
+}
+
+impl Queue<'_> {
+    fn leave(&self, name: &str) {
+        self.core.with_rt(name, |r| r.waiting = false);
+    }
+}
+
+impl Drop for Queue<'_> {
+    fn drop(&mut self) {
+        self.names.iter().for_each(|n| self.leave(n));
+    }
+}
+
 fn is_active(s: State) -> bool {
     matches!(s, State::Running | State::Starting | State::Stopping)
+}
+
+fn is_up(s: State) -> bool {
+    matches!(s, State::Running | State::Starting)
+}
+
+/// Those of `targets`, the services that a stop of `names` is for, that stay up: each is
+/// up and in another group too, where something else is up and stays so. What such a
+/// service needs is kept with it.
+fn keeps(cfg: &Config, names: &[String], targets: &[String], up: impl Fn(&str) -> bool) -> Vec<Kept> {
+    let stopped: BTreeSet<&String> = targets.iter().collect();
+    let mut kept: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (g, members) in cfg.groups.iter().filter(|(g, _)| !names.contains(g)) {
+        if !members.iter().any(|m| !stopped.contains(m) && up(m)) {
+            continue;
+        }
+        let shared: Vec<String> = members.iter().filter(|m| stopped.contains(m) && up(m)).cloned().collect();
+        for n in cfg.start_order(&shared).into_iter().filter(|n| stopped.contains(n) && up(n)) {
+            kept.entry(n).or_default().push(g.clone());
+        }
+    }
+    kept.into_iter().map(|(name, by)| Kept { name, by }).collect()
 }
 
 fn unix_now() -> u64 {
@@ -288,27 +480,33 @@ impl Core {
     }
 
     pub fn with_session(cfg: Config, session: Session) -> Arc<Core> {
-        // Beside the session file; a core that saves no session saves no favourites either.
-        let favourites = match session.file_path() {
-            Some(p) => crate::favourites::Favourites::beside(p),
-            None => crate::favourites::Favourites::none(),
-        };
         Arc::new(Core {
-            favourites,
-            cfg: RwLock::new(Arc::new(cfg)),
+            // Beside the session file; a core that saves no session saves no stars either.
+            listing: Listing::beside(session.file_path()),
+            holders: Mutex::default(),
+            cfg: RwLock::new((Arc::new(cfg), 0)),
             rt: Mutex::default(),
             starts: Mutex::default(),
             shutting_down: AtomicBool::new(false),
             session,
             budget_lock: tokio::sync::Mutex::new(()),
             budget: Mutex::default(),
+            names: Default::default(),
+            loading: Default::default(),
             in_flight: Mutex::default(),
+            stopping: Mutex::default(),
             traffic_seen: AtomicBool::new(false),
+            measure: Default::default(),
         })
     }
 
     pub fn config(&self) -> Arc<Config> {
-        self.cfg.read().unwrap().clone()
+        self.cfg.read().unwrap().0.clone()
+    }
+
+    fn set_config(&self, new: Config) {
+        let mut cfg = self.cfg.write().unwrap();
+        *cfg = (Arc::new(new), cfg.1 + 1);
     }
 
     pub fn state(&self, name: &str) -> State {
@@ -320,7 +518,30 @@ impl Core {
         if !self.config().services.contains_key(name) {
             bail!("unknown service '{name}'");
         }
-        self.favourites.set(name, on).map_err(|e| anyhow!("cannot save favourites: {e}"))
+        self.listing.star(name, on).map_err(|e| anyhow!("cannot save favourites: {e}"))
+    }
+
+    /// List a service that is in several groups under `group`, for the app.
+    pub fn list_under(&self, name: &str, group: &str) -> Result<()> {
+        if !self.config().groups.get(group).is_some_and(|m| m.iter().any(|m| m == name)) {
+            bail!("'{name}' is not in a group '{group}'");
+        }
+        self.listing.list_under(name, group).map_err(|e| anyhow!("cannot save where it is listed: {e}"))
+    }
+
+    /// A group has a new name: what is listed under it stays there.
+    pub fn group_renamed(&self, old: &str, new: &str) {
+        if let Err(e) = self.listing.rename_group(old, new) {
+            say!("warning: cannot save what is listed under {new}: {e}");
+        }
+    }
+
+    /// The definition that Undo in the app goes back to, when the service has another now:
+    /// the one it was last started with, or had before the app changed it.
+    pub fn before_changes(&self, name: &str) -> Option<Service> {
+        let cfg = self.config();
+        let svc = cfg.services.get(name)?;
+        self.rt.lock().unwrap().get(name)?.ran.clone().filter(|r| r.kind == svc.kind && !r.starts_like(svc))
     }
 
     /// Process ids of the services this core started; each leads its process group.
@@ -329,16 +550,29 @@ impl Core {
     }
 
     fn with_rt<R>(&self, name: &str, f: impl FnOnce(&mut Runtime) -> R) -> R {
+        f(Self::entry(&mut self.rt.lock().unwrap(), name))
+    }
+
+    fn entry<'a>(map: &'a mut HashMap<String, Runtime>, name: &str) -> &'a mut Runtime {
+        map.entry(name.to_string()).or_insert_with(|| Runtime { name: Arc::new(Mutex::new(name.into())), ..Default::default() })
+    }
+
+    /// [`Core::with_rt`] for a task that goes on through a rename: `name` is its service's own.
+    /// `None` once that is removed, also when another has its name by now.
+    fn with_named<R>(&self, name: &Arc<Mutex<String>>, f: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
         let mut map = self.rt.lock().unwrap();
-        f(map.entry(name.to_string()).or_default())
+        // Read under the map's lock, which a rename holds.
+        let now = name.lock().unwrap().clone();
+        map.get_mut(&now).filter(|r| Arc::ptr_eq(&r.name, name)).map(f)
+    }
+
+    /// The definition of `svc` that counts now (see [`Runtime::live`]).
+    fn live(&self, svc: &Service) -> Service {
+        self.with_rt(&svc.name, |r| r.live(svc).clone())
     }
 
     fn state_of(&self, name: &str) -> State {
         self.rt.lock().unwrap().get(name).map(|r| r.state).unwrap_or_default()
-    }
-
-    fn log(&self, name: &str, line: &str) {
-        self.with_rt(name, |r| r.logs.push(line));
     }
 
     fn start_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -355,10 +589,20 @@ impl Core {
     }
 
     pub async fn start_as(self: &Arc<Self>, name: &str, caller: Caller) -> Result<Vec<OpResult>> {
-        let cfg = self.config();
-        let targets = expand_for(&cfg, name, caller)?;
-        self.want(&cfg.start_order(&targets));
+        let (cfg, targets, _flight) = self.claim(|cfg| expand_for(cfg, name, caller)).await?;
         Ok(self.start_targets(&cfg, name, &targets, caller).await)
+    }
+
+    /// What `pick` chooses from the config to start. It is wanted from now on, with all that
+    /// it needs, and keeps its name until the start is over.
+    async fn claim(&self, pick: impl FnOnce(&Config) -> Result<Vec<String>>) -> Result<(Arc<Config>, Vec<String>, Flight<'_>)> {
+        let _names = self.names.read().await;
+        let cfg = self.config();
+        let targets = pick(&cfg)?;
+        let chain = cfg.start_order(&targets);
+        self.want(&chain);
+        let flight = self.fly(&chain);
+        Ok((cfg, targets, flight))
     }
 
     /// Record that the user wants these running. Dependencies count too: they keep
@@ -371,25 +615,51 @@ impl Core {
 
     async fn start_targets(self: &Arc<Self>, cfg: &Config, name: &str, targets: &[String], caller: Caller) -> Vec<OpResult> {
         let chain = cfg.start_order(targets);
-        let _flight = self.fly(&chain);
+        let queue = self.queue(&chain);
         let (mut out, _) = self.make_room(cfg, &chain, name, caller, true).await;
-        for s in chain {
-            let was_running = self.state_of(&s) == State::Running;
-            let r = self.start_one(&s).await;
+        for (i, s) in chain.iter().enumerate() {
+            let was_running = self.state_of(s) == State::Running;
+            let r = match self.blocked(cfg, s, &BTreeSet::new(), caller) {
+                Some(why) => OpResult::failed(s, &why, vec![]),
+                None => self.start_one(s).await,
+            };
+            queue.leave(s);
             let ok = r.ok;
             // A dependency nobody asked for that was already up is not news.
-            let quiet = ok && was_running && !targets.contains(&s);
-            if visible(cfg, &s, caller) && !quiet {
+            let quiet = ok && was_running && !targets.contains(s);
+            if visible(cfg, s, caller) && !quiet {
                 out.push(r);
             } else if !ok {
                 // A hidden dependency failed: say so without naming it.
                 out.push(OpResult::failed(name, "a service it needs failed to start", vec![]));
             }
             if !ok {
+                let needs_it = |n: &&String| cfg.start_order(std::slice::from_ref(*n)).contains(s);
+                chain[i + 1..].iter().filter(needs_it).for_each(|n| self.not_its_own_failure(n));
                 break;
             }
         }
         out
+    }
+
+    /// Why `name` is not to be started: a service it needs is in `failed`, or has been
+    /// stopped since the start was asked for, which made it a wanted one.
+    fn blocked(&self, cfg: &Config, name: &str, failed: &BTreeSet<String>, caller: Caller) -> Option<String> {
+        let stopped = |n: &String| !self.session.is_wanted(n);
+        let dep = cfg.services[name].needs.iter().find(|n| failed.contains(*n) || stopped(n))?;
+        let who = if visible(cfg, dep, caller) { dep } else { "a service it needs" };
+        Some(format!("not started: {who} {}", if stopped(dep) { "was stopped" } else { "failed" }))
+    }
+
+    /// `name` is not started because something it needs failed. If it failed by itself
+    /// before, that is not why it does not run now.
+    fn not_its_own_failure(&self, name: &str) {
+        self.with_rt(name, |r| {
+            if r.state == State::Failed && r.pid.is_none() {
+                (r.state, r.error) = (State::Stopped, None);
+                r.op_epoch += 1;
+            }
+        });
     }
 
     /// Stop a service, or a group in reverse dependency order.
@@ -399,36 +669,48 @@ impl Core {
     }
 
     pub async fn stop_as(self: &Arc<Self>, name: &str, caller: Caller) -> Result<Vec<OpResult>> {
-        let cfg = self.config();
-        let targets = expand_for(&cfg, name, caller)?;
-        // Stopped on purpose: no longer wanted, whether or not the stop succeeds.
-        self.session.unwant(&cfg.stop_order(&targets));
-        Ok(self.stop_targets(&cfg, &targets, caller).await)
+        self.stop_many_as(&[name.to_string()], caller).await
     }
 
-    /// Stop every service that is not stopped, dependents first: the desktop
-    /// tray's Stop all. Like any stop by the user, they are no longer wanted.
+    /// Stop every service that is not stopped, or is about to start, dependents first: the
+    /// desktop tray's Stop all. Like any stop by the user, they are no longer wanted.
     pub async fn stop_all(self: &Arc<Self>) -> Vec<OpResult> {
+        let names = self.names.read().await;
         let cfg = self.config();
-        let targets: Vec<String> =
-            cfg.services.keys().filter(|n| self.state_of(n) != State::Stopped).cloned().collect();
-        self.session.unwant(&cfg.stop_order(&targets));
-        self.stop_targets(&cfg, &targets, Caller::User).await
+        let targets: Vec<String> = {
+            let rt = self.rt.lock().unwrap();
+            cfg.services.keys().filter(|n| self.shown(n, rt.get(*n)) != State::Stopped).cloned().collect()
+        };
+        let _claim = self.give_up(&targets);
+        drop(names);
+        self.stop_targets(&cfg, &targets, Caller::User, false).await
     }
 
-    async fn stop_targets(self: &Arc<Self>, cfg: &Config, targets: &[String], caller: Caller) -> Vec<OpResult> {
+    /// `targets` are to be stopped on purpose: no longer wanted, whether or not that succeeds.
+    fn give_up(&self, targets: &[String]) -> Flight<'_> {
+        self.session.unwant(targets);
+        Flight::new(&self.stopping, targets)
+    }
+
+    /// `again`: to start them again.
+    async fn stop_targets(self: &Arc<Self>, cfg: &Config, targets: &[String], caller: Caller, again: bool) -> Vec<OpResult> {
         let mut out = Vec::new();
         for s in cfg.stop_order(targets) {
-            out.push(self.stop_one(cfg, &s, caller).await);
+            out.push(if !again && self.session.is_wanted(&s) {
+                // By a start that came after the stop, before this one's turn.
+                OpResult::new(&s, true, format!("kept {s}: it was started again"))
+            } else {
+                self.stop_one(cfg, &s, caller, again).await
+            });
         }
         out
     }
 
     pub async fn restart_as(self: &Arc<Self>, name: &str, caller: Caller) -> Result<Vec<OpResult>> {
-        let cfg = self.config();
-        let targets = expand_for(&cfg, name, caller)?;
-        self.want(&cfg.start_order(&targets));
-        let stopped = self.stop_targets(&cfg, &targets, caller).await;
+        // Claimed, so that nothing of it is stopped for room before it runs again.
+        let (cfg, targets, _flight) = self.claim(|cfg| expand_for(cfg, name, caller)).await?;
+        let _queue = self.queue(&targets);
+        let stopped = self.stop_targets(&cfg, &targets, caller, true).await;
         if stopped.iter().any(|r| !r.ok) {
             return Ok(stopped);
         }
@@ -492,7 +774,7 @@ impl Core {
                 }
             });
             if gone {
-                core.session.gone(&name, pid);
+                core.session.gone(pid);
             }
         });
     }
@@ -511,42 +793,47 @@ impl Core {
             }
         }
         let _done = Done(&self.session);
-        let names = self.session.take_offer();
-        Ok(self.restore_names(&names).await)
-    }
-
-    async fn restore_names(self: &Arc<Self>, names: &[String]) -> Vec<OpResult> {
-        let cfg = self.config();
-        let targets: Vec<String> = names.iter().filter(|n| cfg.services.contains_key(*n)).cloned().collect();
-        self.start_batch(&cfg, &targets, Caller::User, false).await
+        let offered = |cfg: &Config| self.session.take_offer().into_iter().filter(|n| cfg.services.contains_key(n)).collect();
+        let (cfg, targets, _flight) = self.claim(|cfg| Ok(offered(cfg))).await?;
+        Ok(self.start_batch(&cfg, &targets, Caller::User, false).await)
     }
 
     /// Start several services and groups at once, dependencies first. Unlike a single
     /// start, a failure skips only what depends on it: the others still start.
     pub async fn start_many_as(self: &Arc<Self>, names: &[String], caller: Caller) -> Result<Vec<OpResult>> {
-        let cfg = self.config();
-        let targets = expand_all(&cfg, names, caller)?;
-        self.want(&cfg.start_order(&targets));
+        let (cfg, targets, _flight) = self.claim(|cfg| expand_all(cfg, names, caller)).await?;
         Ok(self.start_batch(&cfg, &targets, caller, true).await)
     }
 
     /// Start every service, dependencies first and within the memory budget.
     pub async fn start_all_as(self: &Arc<Self>, caller: Caller) -> Result<Vec<OpResult>> {
-        let cfg = self.config();
-        let names: Vec<String> = cfg.services.keys().filter(|n| visible(&cfg, n, caller)).cloned().collect();
-        self.start_many_as(&names, caller).await
+        let all = |cfg: &Config| cfg.services.keys().filter(|n| visible(cfg, n, caller)).cloned().collect::<Vec<_>>();
+        let (cfg, targets, _flight) = self.claim(|cfg| expand_all(cfg, &all(cfg), caller)).await?;
+        Ok(self.start_batch(&cfg, &targets, caller, true).await)
     }
 
-    /// Stop several services and groups at once, dependents first.
+    /// Stop several services and groups at once, dependents first. A service that is
+    /// not named itself, only through its group, stays up while another group uses it.
     pub async fn stop_many_as(self: &Arc<Self>, names: &[String], caller: Caller) -> Result<Vec<OpResult>> {
+        let held = self.names.read().await;
         let cfg = self.config();
-        let targets = expand_all(&cfg, names, caller)?;
-        self.session.unwant(&cfg.stop_order(&targets));
-        Ok(self.stop_targets(&cfg, &targets, caller).await)
+        let mut targets = expand_all(&cfg, names, caller)?;
+        let mut kept = {
+            let rt = self.rt.lock().unwrap();
+            keeps(&cfg, names, &targets, |n| is_up(self.shown(n, rt.get(n))))
+        };
+        kept.retain(|k| !names.contains(&k.name));
+        targets.retain(|t| !kept.iter().any(|k| k.name == *t));
+        let _claim = self.give_up(&targets);
+        drop(held);
+        let mut out = self.stop_targets(&cfg, &targets, caller, false).await;
+        let known = |g: &String| cfg.groups[g].iter().any(|m| visible(&cfg, m, caller));
+        out.extend(kept.into_iter().map(|k| OpResult::kept(&k.name, k.by.into_iter().filter(known).collect())));
+        Ok(out)
     }
 
-    /// Start `targets` and what they need, target by target in dependency order. A
-    /// failure skips only what depends on it. The batch counts as one start for the
+    /// Start `targets` and what they need, all of them wanted, target by target in dependency
+    /// order. A failure skips only what depends on it. The batch counts as one start for the
     /// budget: making room for a later target never stops what an earlier one just
     /// started. A target the user stops meanwhile is skipped. `loud`: report targets
     /// that were already running too.
@@ -556,17 +843,18 @@ impl Core {
         let mut out = Vec::new();
         // Where the batch said the budget can't be met: said once, with the latest figures.
         let mut over_at: Option<usize> = None;
-        let _flight = self.fly(&cfg.start_order(targets));
-        for t in cfg.start_order(targets).into_iter().filter(|n| targets.contains(n)) {
+        let order = cfg.start_order(targets);
+        let queue = self.queue(&order);
+        for t in order.iter().filter(|n| targets.contains(n)) {
             if self.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
-            if !self.session.is_wanted(&t) {
+            if !self.session.is_wanted(t) {
+                queue.leave(t);
                 continue;
             }
-            let chain = cfg.start_order(std::slice::from_ref(&t));
-            self.want(&chain);
-            let (room, over) = self.make_room(cfg, &chain, &t, caller, over_at.is_none()).await;
+            let chain = cfg.start_order(std::slice::from_ref(t));
+            let (room, over) = self.make_room(cfg, &chain, t, caller, over_at.is_none()).await;
             match (over, over_at) {
                 (true, Some(i)) => out.splice(i..=i, room).for_each(drop),
                 (true, None) => {
@@ -580,16 +868,18 @@ impl Core {
                     continue;
                 }
                 let shown = visible(cfg, &s, caller);
-                if let Some(dep) = cfg.services[&s].needs.iter().find(|n| failed.contains(*n)) {
-                    let dep = if visible(cfg, dep, caller) { dep.as_str() } else { "a service it needs" };
+                if let Some(why) = self.blocked(cfg, &s, &failed, caller) {
                     if shown {
-                        out.push(OpResult::failed(&s, &format!("not started: {dep} failed"), vec![]));
+                        out.push(OpResult::failed(&s, &why, vec![]));
                     }
+                    self.not_its_own_failure(&s);
+                    queue.leave(&s);
                     failed.insert(s);
                     continue;
                 }
                 let was_running = self.state_of(&s) == State::Running;
                 let r = self.start_one(&s).await;
+                queue.leave(&s);
                 if !r.ok {
                     failed.insert(s);
                     if shown {
@@ -614,10 +904,11 @@ impl Core {
 
     #[cfg(test)]
     pub async fn logs(&self, name: &str, lines: usize, grep: Option<&str>) -> Result<Vec<String>> {
-        self.logs_as(name, lines, grep, Caller::User).await
+        self.logs_as(name, lines, grep, Caller::User, false).await
     }
 
-    pub async fn logs_as(&self, name: &str, lines: usize, grep: Option<&str>, caller: Caller) -> Result<Vec<String>> {
+    /// `again`: read once more by what shows them already, so not a use.
+    pub async fn logs_as(&self, name: &str, lines: usize, grep: Option<&str>, caller: Caller, again: bool) -> Result<Vec<String>> {
         let cfg = self.config();
         let Some(svc) = cfg.services.get(name).filter(|_| visible(&cfg, name, caller)) else {
             // A group: say so and name its services, rather than claiming it does not exist.
@@ -627,7 +918,9 @@ impl Core {
             bail!("unknown service '{name}'");
         };
         let re = grep.filter(|g| !g.is_empty()).map(logs::grep_regex);
-        self.touch(name);
+        if !again {
+            self.touch(name);
+        }
         Ok(self.tail(svc, lines, re.as_ref()).await)
     }
 
@@ -636,9 +929,18 @@ impl Core {
         self.snapshot_as(Caller::User)
     }
 
+    /// The state a service shows: one that waits for its start is starting, unless it has
+    /// been stopped since.
+    fn shown(&self, name: &str, r: Option<&Runtime>) -> State {
+        let state = r.map(|r| r.state).unwrap_or_default();
+        let waits = r.is_some_and(|r| r.waiting) && !is_active(state) && self.session.is_wanted(name);
+        if waits { State::Starting } else { state }
+    }
+
     pub fn snapshot_as(&self, caller: Caller) -> Snapshot {
-        let cfg = self.config();
+        // In this order: a rename changes the config while it holds the services.
         let rt = self.rt.lock().unwrap();
+        let (cfg, revision) = self.cfg.read().unwrap().clone();
         let now = SystemTime::now();
         let services = cfg
             .services
@@ -646,7 +948,9 @@ impl Core {
             .filter(|s| visible(&cfg, &s.name, caller))
             .map(|s| {
                 let r = rt.get(&s.name);
-                let state = r.map(|r| r.state).unwrap_or_default();
+                let state = self.shown(&s.name, r);
+                let port = r.map_or(s, |r| r.live(s)).port;
+                let port_open = r.is_some_and(|r| r.port_open);
                 let uptime = match state {
                     State::Running | State::Starting | State::Stopping => r
                         .and_then(|r| r.started_at)
@@ -658,12 +962,17 @@ impl Core {
                     name: s.name.clone(),
                     kind: s.kind,
                     state,
-                    port: s.port,
-                    port_open: r.is_some_and(|r| r.port_open),
+                    port,
+                    port_open,
                     pid: r.and_then(|r| r.pid),
                     uptime_secs: uptime,
-                    error: r.and_then(|r| r.error.clone()),
+                    error: r.and_then(|r| r.error.clone()).filter(|_| state != State::Starting),
+                    cause: r.filter(|r| state == State::Failed && r.died).and_then(|r| r.logs.cause(r.logs_from)),
                     note: r.and_then(|r| r.note.clone()),
+                    quiet: state == State::Running && r.and_then(|r| r.closed_since).is_some_and(|t| t.elapsed() >= QUIET_AFTER),
+                    held_by: port.filter(|_| port_open && !is_active(state)).map(|p| self.holder_in(&cfg, &rt, p, caller)),
+                    changed: r.and_then(|r| r.ran.as_ref()).is_some_and(|ran| !ran.starts_like(s)),
+                    freed: r.is_some_and(|r| r.freed.is_some()),
                     groups: cfg.groups.iter().filter(|(_, m)| m.contains(&s.name)).map(|(g, _)| g.clone()).collect(),
                     needs: s.needs.iter().filter(|n| visible(&cfg, n, caller)).cloned().collect(),
                     keep_alive: s.keep_alive,
@@ -695,27 +1004,104 @@ impl Core {
         } else {
             RestoreStatus::default()
         };
+        let keeps = match caller {
+            Caller::User => cfg
+                .groups
+                .iter()
+                .map(|(g, m)| (g.clone(), keeps(&cfg, std::slice::from_ref(g), m, |n| is_up(self.shown(n, rt.get(n))))))
+                .filter(|(_, kept)| !kept.is_empty())
+                .collect(),
+            Caller::Agent => BTreeMap::new(),
+        };
+        let freed: BTreeMap<&String, u64> = rt
+            .iter()
+            .filter(|(n, _)| caller == Caller::User && cfg.services.contains_key(*n))
+            .filter_map(|(n, r)| Some((n, r.freed.filter(|f| !f.seen)?.bytes)))
+            .collect();
         let budget = self.budget.lock().unwrap();
         let memory = MemoryStatus {
             budget_mb: cfg.settings.memory_budget_mb,
             used_bytes,
             over: budget.over.clone(),
+            freed: freed.keys().map(|n| n.to_string()).collect(),
+            freed_bytes: freed.values().sum(),
             events: if caller == Caller::User { budget.events.iter().cloned().collect() } else { vec![] },
         };
-        let favourites = if caller == Caller::User {
-            self.favourites.list().into_iter().filter(|n| cfg.services.contains_key(n)).collect()
-        } else {
-            vec![]
-        };
-        Snapshot { config_path: cfg.path.display().to_string(), services, groups, restore, memory, favourites }
+        let (mut favourites, mut listed) = (vec![], BTreeMap::new());
+        if caller == Caller::User {
+            favourites.extend(self.listing.starred().into_iter().filter(|n| cfg.services.contains_key(n)));
+            let under = self.listing.under();
+            for name in cfg.services.keys() {
+                let mut of = cfg.groups.iter().filter(|(_, m)| m.contains(name)).map(|(g, _)| g);
+                if let (Some(first), Some(_)) = (of.next(), of.next()) {
+                    let chosen = under.get(name).filter(|g| cfg.groups.get(*g).is_some_and(|m| m.contains(name)));
+                    listed.insert(name.clone(), chosen.unwrap_or(first).clone());
+                }
+            }
+        }
+        Snapshot {
+            config_path: cfg.path.display().to_string(),
+            revision,
+            services,
+            groups,
+            keeps,
+            listed,
+            restore,
+            memory,
+            favourites,
+        }
     }
 
-    /// Re-read the config file. Running processes whose service was removed, or whose
-    /// type changed, are stopped.
-    pub async fn reload(self: &Arc<Self>) -> Result<Vec<String>> {
+    /// Who listens on `port`, as `caller` may know it: a service that runs with it, or
+    /// what was found when it was last looked up.
+    fn holder_in(&self, cfg: &Config, rt: &HashMap<String, Runtime>, port: u16, caller: Caller) -> Holder {
+        let ours = cfg.services.values().find(|s| rt.get(&s.name).is_some_and(|r| is_active(r.state) && r.live(s).port == Some(port)));
+        match ours {
+            Some(s) if visible(cfg, &s.name, caller) => Holder { name: s.name.clone(), service: true },
+            Some(_) => Holder::default(),
+            None => self.holders.lock().unwrap().get(&port).map(|(h, _)| h.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Who listens on `port` now, as `caller` may know it; `None` when nothing does.
+    pub async fn port_holder(&self, port: u16, caller: Caller) -> Option<Holder> {
+        if !health::port_open(port).await {
+            return None;
+        }
+        self.look_up_holders(&[port]).await;
+        Some(self.holder_in(&self.config(), &self.rt.lock().unwrap(), port, caller))
+    }
+
+    /// Find out which programs hold `ports`, unless that is known since a moment ago.
+    async fn look_up_holders(&self, ports: &[u16]) {
+        for p in ports {
+            let known = self.holders.lock().unwrap().get(p).is_some_and(|(_, at)| at.elapsed() < HOLDER_FOR);
+            if !known {
+                let name = crate::detect::running::listener_on(*p).await.unwrap_or_default();
+                self.holders.lock().unwrap().insert(*p, (Holder { name, service: false }, Instant::now()));
+            }
+        }
+    }
+
+    /// Read the config again, at the user's request. Running processes whose service was
+    /// removed, or whose type changed, are stopped.
+    pub async fn reload(self: &Arc<Self>) -> Result<Reloaded> {
+        let _loading = self.loading.lock().await;
+        self.read_config(false).await
+    }
+
+    /// Read the config again after a change made in the app, which can take it back: a
+    /// service that does not run keeps in mind what it had before.
+    pub async fn reload_edited(self: &Arc<Self>) -> Result<Reloaded> {
+        let _loading = self.loading.lock().await;
+        self.read_config(true).await
+    }
+
+    /// The caller holds `loading`.
+    async fn read_config(self: &Arc<Self>, edited: bool) -> Result<Reloaded> {
         let old = self.config();
         let new = if old.path.exists() { Config::load(&old.path)? } else { Config::empty(&old.path) };
-        let mut notes = Vec::new();
+        let mut done = Reloaded::default();
         let affected: Vec<(&String, &Service, &str)> = old
             .services
             .iter()
@@ -725,28 +1111,97 @@ impl Core {
                 Some(_) => None,
             })
             .collect();
-        // Hold the start locks of affected services until the new config is in place:
-        // a start already under way finishes (and is stopped below), and none can begin
-        // from the old definition in between. Starts read the config under this lock.
+        // Hold the start locks of affected services until the new config is in place, so
+        // that no start begins from the old definition in between: starts read the config
+        // under this lock. A start already under way is cancelled first, as by a stop.
+        // What cannot be cut short, `docker compose up`, is not waited for: that start
+        // backs out when it gets there.
         let locks: Vec<_> = affected.iter().map(|(name, _, _)| self.start_lock(name)).collect();
         let mut guards = Vec::new();
-        for l in &locks {
-            guards.push(l.lock().await);
-        }
-        for (name, svc, why) in &affected {
-            if svc.kind == Kind::Process && matches!(self.state_of(name), State::Running | State::Starting) {
-                self.stop_one(&old, name, Caller::User).await;
-                notes.push(format!("stopped {name}: {why}"));
+        for ((name, svc, _), l) in affected.iter().zip(&locks) {
+            let busy = l.try_lock().is_err();
+            if self.state_of(name) == State::Starting || (busy && svc.kind == Kind::Process) {
+                self.stop_one(&old, name, Caller::User, false).await;
+                done.stopped.push(name.to_string());
             }
-            // Keep the entry while a process is still alive, so shutdown can still find it.
+        }
+        for l in &locks {
+            guards.push(tokio::time::timeout(Duration::from_secs(5), l.lock()).await.ok());
+        }
+        for ((name, svc, why), guard) in affected.iter().zip(&guards) {
+            if svc.kind == Kind::Process && matches!(self.state_of(name), State::Running | State::Starting) {
+                self.stop_one(&old, name, Caller::User, false).await;
+                done.stopped.push(name.to_string());
+            }
+            if done.stopped.contains(name) {
+                done.notes.push(format!("stopped {name}: {why}"));
+            }
+            // Keep the entry while a process is still alive, so shutdown can still find it,
+            // and while a start has still to see that it is cancelled.
             let mut rt = self.rt.lock().unwrap();
-            if rt.get(*name).is_some_and(|r| r.pid.is_none()) {
+            if guard.is_some() && rt.get(*name).is_some_and(|r| r.pid.is_none()) {
                 rt.remove(*name);
             }
         }
-        *self.cfg.write().unwrap() = Arc::new(new);
+        for (name, was) in &old.services {
+            let Some(now) = new.services.get(name) else { continue };
+            self.with_rt(name, |r| {
+                if edited && !was.starts_like(now) {
+                    r.ran.get_or_insert_with(|| was.clone());
+                } else if !edited && !is_active(r.state) {
+                    r.ran = None;
+                }
+            });
+        }
+        self.set_config(new);
         drop(guards);
-        Ok(notes)
+        Ok(done)
+    }
+
+    /// Rename a service, which goes on running: `write` changes the config.
+    pub async fn rename(self: &Arc<Self>, old: &str, new: &str, write: impl FnOnce() -> Result<Edited> + Send + 'static) -> Result<Edited> {
+        let _loading = self.loading.lock().await;
+        // One of that name may just have been removed from the file: it ends first.
+        if self.config().services.contains_key(new) {
+            self.read_config(true).await?;
+        }
+        let names = self.names.write().await;
+        let claimed = |name: &str| [&self.in_flight, &self.stopping].iter().any(|m| m.lock().unwrap().contains_key(name));
+        if claimed(old) || matches!(self.state_of(old), State::Starting | State::Stopping) {
+            bail!("{old} is starting or stopping. Rename it when that is done.");
+        }
+        let runs = || self.rt.lock().unwrap().get(new).is_some_and(|r| r.pid.is_some());
+        if !self.config().services.contains_key(new) && (claimed(new) || runs()) {
+            bail!("The {new} that was removed has not stopped yet. Try again when it has.");
+        }
+        let edited = tokio::task::spawn_blocking(write).await??;
+        {
+            // Under this lock, so that a status shows all of it or nothing.
+            let mut rt = self.rt.lock().unwrap();
+            let mut cfg = (*self.config()).clone();
+            if let Some(svc) = cfg.services.remove(old) {
+                cfg.services.insert(new.into(), Service { name: new.into(), ..svc });
+            }
+            let lists = cfg.services.values_mut().map(|s| &mut s.needs).chain(cfg.groups.values_mut());
+            lists.flatten().filter(|n| *n == old).for_each(|n| *n = new.into());
+            if let Some(mut r) = rt.remove(old) {
+                *r.name.lock().unwrap() = new.into();
+                if let Some(ran) = &mut r.ran {
+                    ran.name = new.into();
+                }
+                rt.insert(new.into(), r);
+            }
+            self.starts.lock().unwrap().remove(old);
+            self.session.rename(old, new);
+            if let Err(e) = self.listing.rename_service(old, new) {
+                say!("warning: cannot save the star or place of {new}: {e}");
+            }
+            self.set_config(cfg);
+        }
+        drop(names);
+        // For what else has changed in the files since they were read.
+        self.read_config(true).await?;
+        Ok(edited)
     }
 
     /// Stop every process this core started. Docker containers are left as they are.
@@ -783,42 +1238,62 @@ impl Core {
 
     // ---- start -------------------------------------------------------------
 
+    /// Start a service that is wanted. One that has been stopped since its start was asked
+    /// for, while it waited for room or for what it needs, is not wanted any more.
     async fn start_one(self: &Arc<Self>, name: &str) -> OpResult {
-        let stops_before = self.with_rt(name, |r| r.stop_seq);
         let lock = self.start_lock(name);
         let _guard = lock.lock().await;
+        loop {
+            if let Some(r) = self.start_locked(name).await {
+                return r;
+            }
+        }
+    }
+
+    /// One try, under the start lock. `None`: a restart has cut it short, and wants it to run.
+    async fn start_locked(self: &Arc<Self>, name: &str) -> Option<OpResult> {
         if self.shutting_down.load(Ordering::SeqCst) {
-            return OpResult::failed(name, "PortKeep is shutting down", vec![]);
+            return Some(OpResult::failed(name, "PortKeep is shutting down", vec![]));
         }
         // Read the definition under the lock, so a reload that happened meanwhile counts.
         let cfg = self.config();
         let Some(svc) = cfg.services.get(name) else {
-            return OpResult::failed(name, "not in config", vec![]);
+            return Some(OpResult::failed(name, "not in config", vec![]));
         };
 
         // Let a stop in progress finish before starting again.
         let wait_until = Instant::now() + svc.stop_timeout + Duration::from_secs(5);
-        while self.state_of(name) == State::Stopping && Instant::now() < wait_until {
+        while self.with_rt(name, |r| r.state == State::Stopping || r.stops > 0) && Instant::now() < wait_until {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if self.with_rt(name, |r| r.stop_seq) != stops_before {
-            return OpResult::failed(name, "stopped before it was ready", vec![]);
-        }
         if svc.kind != Kind::Process {
-            let epoch = self.with_rt(name, |r| r.op_epoch);
-            let st = Self::container_state(svc).await;
-            self.apply_container_state(svc, st, epoch, false);
+            let (live, look) = self.with_rt(name, |r| (r.live(svc).clone(), r.look()));
+            let st = Self::container_state(&live).await;
+            self.apply_container_state(&live, st, look, false);
         }
         if self.state_of(name) == State::Running {
             self.touch(name);
-            return OpResult::ok(svc, " (already running)");
+            return Some(OpResult::ok(svc, " (already running)"));
         }
 
-        // A stop that arrives from here on cancels this start.
-        self.with_rt(name, |r| {
+        // A stop that arrives from here on cancels this start: it sets this again, after the
+        // service has left the wanted set.
+        let cancelled = self.with_rt(name, |r| {
+            if !self.session.is_wanted(name) {
+                return true;
+            }
             r.stop_requested = false;
             r.op_epoch += 1;
+            r.ran = Some(svc.clone());
+            r.freed = None;
+            r.closed_since = None;
+            r.logs_from = r.logs.next_seq();
+            r.died = false;
+            false
         });
+        if cancelled {
+            return Some(OpResult::failed(name, "stopped before it was ready", vec![]));
+        }
         let res = match svc.kind {
             Kind::Process => self.start_process(svc).await,
             Kind::Docker | Kind::Compose => self.start_container(svc).await,
@@ -834,12 +1309,13 @@ impl Core {
                     });
                 }
                 self.touch(name);
-                OpResult::ok(svc, "")
+                self.measure.notify_one();
+                Some(OpResult::ok(svc, ""))
             }
             Err(e) => {
                 let reason = e.to_string();
                 let tail = self.tail(svc, 10, None).await;
-                let stopped_by_user = self.with_rt(name, |r| {
+                let (stopped, again) = self.with_rt(name, |r| {
                     if r.stop_requested {
                         r.state = State::Stopped;
                     } else {
@@ -848,10 +1324,13 @@ impl Core {
                     }
                     r.pid = None;
                     r.logs.push(&format!("── failed: {reason} ──"));
-                    r.stop_requested
+                    (r.stop_requested, r.again)
                 });
-                let reason = if stopped_by_user { "stopped before it was ready".into() } else { reason };
-                OpResult::failed(name, &reason, tail)
+                if stopped && again && self.session.is_wanted(name) {
+                    return None;
+                }
+                let reason = if stopped { "stopped before it was ready".into() } else { reason };
+                Some(OpResult::failed(name, &reason, tail))
             }
         }
     }
@@ -860,16 +1339,20 @@ impl Core {
         if !svc.dir.is_dir() {
             bail!("directory not found: {}", svc.dir.display());
         }
-        if let Some(p) = svc.port {
-            if health::port_open(p).await {
-                bail!("port {p} is already in use by another program");
-            }
+        // Agents can read this error, in the status and in the log of a service they see.
+        let reader = if svc.ai { Caller::Agent } else { Caller::User };
+        if let Some(p) = svc.port
+            && let Some(holder) = self.port_holder(p, reader).await
+        {
+            // Who has it is known at once, not from the next poll on.
+            self.with_rt(&svc.name, |r| r.port_open = true);
+            bail!("port {p} is in use by {holder}");
         }
         let (mut child, outputs) = proc::spawn(svc).map_err(|e| anyhow!("could not launch: {e}"))?;
         let pid = child.id().ok_or_else(|| anyhow!("process exited immediately"))?;
         let (tx, rx) = watch::channel(false);
         let name = svc.name.clone();
-        let (generation, seq) = self.with_rt(&name, |r| {
+        let (generation, seq, named) = self.with_rt(&name, |r| {
             r.generation += 1;
             r.state = State::Starting;
             r.pid = Some(pid);
@@ -878,23 +1361,22 @@ impl Core {
             r.note = None;
             r.exited = Some(rx.clone());
             r.logs.push(&format!("── start (pid {pid}) ──"));
-            (r.generation, r.logs.next_seq())
+            (r.generation, r.logs.next_seq(), r.name.clone())
         });
         for out in outputs {
-            self.pipe_logs(&name, out);
+            self.pipe_logs(named.clone(), out);
         }
         let core = self.clone();
-        let watch_name = name.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
-            let leftover = core.on_exit(&watch_name, generation, pid, &status);
+            let leftover = core.on_exit(&named, generation, pid, &status);
             let _ = tx.send(true);
             // The leader died on its own: clean up anything it left in its group.
             if leftover {
                 proc::terminate_group(pid, Duration::from_secs(5)).await;
             }
             if !proc::group_alive(pid) {
-                core.session.gone(&watch_name, pid);
+                core.session.gone(pid);
             }
         });
         // Recorded so a later launch can stop it if this core dies without cleaning up.
@@ -929,9 +1411,9 @@ impl Core {
     }
 
     /// Returns whether the leader died on its own and left members in its group.
-    fn on_exit(&self, name: &str, generation: u64, pid: u32, status: &std::io::Result<std::process::ExitStatus>) -> bool {
+    fn on_exit(&self, name: &Arc<Mutex<String>>, generation: u64, pid: u32, status: &std::io::Result<std::process::ExitStatus>) -> bool {
         let (success, desc) = describe_exit(status);
-        let unexpected = self.with_rt(name, |r| {
+        let unexpected = self.with_named(name, |r| {
             if r.generation != generation {
                 return false;
             }
@@ -948,15 +1430,15 @@ impl Core {
             } else {
                 r.state = State::Failed;
                 r.error = Some(desc.clone());
+                r.died = status.as_ref().is_ok_and(|s| s.code().is_some());
             }
             true
         });
-        unexpected && proc::group_alive(pid)
+        unexpected == Some(true) && proc::group_alive(pid)
     }
 
-    fn pipe_logs(self: &Arc<Self>, name: &str, mut reader: Box<dyn AsyncRead + Unpin + Send>) {
+    fn pipe_logs(self: &Arc<Self>, name: Arc<Mutex<String>>, mut reader: Box<dyn AsyncRead + Unpin + Send>) {
         let core = self.clone();
-        let name = name.to_string();
         tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
             let mut pending: Vec<u8> = Vec::new();
@@ -988,11 +1470,11 @@ impl Core {
                     }
                 }
                 if !lines.is_empty() {
-                    core.with_rt(&name, |r| lines.iter().for_each(|l| r.logs.push(l)));
+                    core.with_named(&name, |r| lines.iter().for_each(|l| r.logs.push(l)));
                 }
             }
             if !pending.is_empty() {
-                core.log(&name, &String::from_utf8_lossy(&pending));
+                core.with_named(&name, |r| r.logs.push(&String::from_utf8_lossy(&pending)));
             }
         });
     }
@@ -1131,14 +1613,16 @@ impl Core {
 
     // ---- stop --------------------------------------------------------------
 
-    async fn stop_one(self: &Arc<Self>, cfg: &Config, name: &str, caller: Caller) -> OpResult {
-        let Some(svc) = cfg.services.get(name) else {
+    async fn stop_one(self: &Arc<Self>, cfg: &Config, name: &str, caller: Caller, again: bool) -> OpResult {
+        let Some(svc) = cfg.services.get(name).map(|s| self.live(s)) else {
             return OpResult::failed(name, "not in config", vec![]);
         };
+        self.with_rt(name, |r| (r.again, r.stops) = (again, r.stops + 1));
         let res = match svc.kind {
-            Kind::Process => self.stop_process(svc).await,
-            Kind::Docker | Kind::Compose => self.stop_container(svc).await,
+            Kind::Process => self.stop_process(&svc).await,
+            Kind::Docker | Kind::Compose => self.stop_container(&svc).await,
         };
+        self.with_rt(name, |r| r.stops = r.stops.saturating_sub(1));
         match res {
             Ok(was_running) => {
                 let mut line = format!("ok {name}");
@@ -1153,7 +1637,7 @@ impl Core {
                 if !still.is_empty() {
                     line.push_str(&format!(" (still running and needs it: {})", still.join(", ")));
                 }
-                OpResult { name: name.into(), ok: true, line, log_tail: vec![], budget: false }
+                OpResult::new(name, true, line)
             }
             Err(e) => OpResult::failed(name, &e.to_string(), vec![]),
         }
@@ -1163,7 +1647,6 @@ impl Core {
     async fn stop_process(&self, svc: &Service) -> Result<bool> {
         let target = self.with_rt(&svc.name, |r| {
             r.stop_requested = true;
-            r.stop_seq += 1;
             r.op_epoch += 1;
             // Any live pid gets stopped, including a Failed service whose group survived.
             match r.pid {
@@ -1203,7 +1686,7 @@ impl Core {
         if survived {
             bail!("process group {pid} did not exit");
         }
-        self.session.gone(&svc.name, pid);
+        self.session.gone(pid);
         Ok(true)
     }
 
@@ -1217,7 +1700,6 @@ impl Core {
         };
         self.with_rt(&svc.name, |r| {
             r.stop_requested = true;
-            r.stop_seq += 1;
             r.op_epoch += 1;
             if running {
                 r.state = State::Stopping;
@@ -1250,11 +1732,16 @@ impl Core {
     }
 
     fn fly(&self, names: &[String]) -> Flight<'_> {
-        let mut m = self.in_flight.lock().unwrap();
+        Flight::new(&self.in_flight, names)
+    }
+
+    /// Show those of `names` that do not run, or stop now, as starting, until each leaves or
+    /// the queue ends.
+    fn queue<'a>(&'a self, names: &'a [String]) -> Queue<'a> {
         for n in names {
-            *m.entry(n.clone()).or_default() += 1;
+            self.with_rt(n, |r| (r.waiting, r.freed) = (true, None));
         }
-        Flight { core: self, names: names.to_vec() }
+        Queue { core: self, names }
     }
 
     fn in_flight_names(&self) -> BTreeSet<String> {
@@ -1280,7 +1767,7 @@ impl Core {
             .collect()
     }
 
-    /// Log a budget line and keep it for the app.
+    /// Log a budget line and keep it for [`MemoryStatus`].
     fn budget_event(&self, line: &str) {
         out!("memory budget: {line}");
         let mut b = self.budget.lock().unwrap();
@@ -1401,19 +1888,25 @@ impl Core {
         let mut out = Vec::new();
         let mut hidden = 0;
         for name in names {
-            // A start may have claimed it, or shutdown begun, since the plan was made.
+            // To write: no start claims it between this look and the stop's own claim.
+            let held = self.names.write().await;
+            // A start may have claimed it, or shutdown begun, or it was renamed, since the plan was made.
             if self.shutting_down.load(Ordering::SeqCst)
                 || self.in_flight.lock().unwrap().contains_key(name)
                 || self.state_of(name) != State::Running
             {
                 continue;
             }
+            let _claim = self.give_up(std::slice::from_ref(name));
+            drop(held);
             let (mem, used) = self.with_rt(name, |r| (r.mem.filter(|m| *m > 0).or(r.last_mem).unwrap_or(0), r.last_used));
             let ago = used.map_or("not used yet".to_string(), |t| format!("last used {} ago", memory::fmt_ago(t.elapsed().as_secs())));
             let detail = format!("{}, {ago}", memory::fmt(mem));
-            self.session.unwant(std::slice::from_ref(name));
             self.with_rt(name, |r| r.logs.push(&format!("── stopping: memory budget ({detail}) ──")));
-            let r = self.stop_one(cfg, name, Caller::User).await;
+            let r = self.stop_one(cfg, name, Caller::User, false).await;
+            if r.ok {
+                self.with_rt(name, |r| r.freed = Some(Freed { bytes: mem, seen: false }));
+            }
             let (reply, log) = match (r.ok, for_start) {
                 (true, Some(t)) => (format!("stopped {name} to make room ({detail})"), format!("stopped {name} to make room for {t} ({detail})")),
                 (true, None) => {
@@ -1440,6 +1933,23 @@ impl Core {
         out
     }
 
+    /// The user has seen that `names` were stopped for the budget. Others may have followed.
+    pub fn freed_seen(&self, names: &[String]) {
+        let mut rt = self.rt.lock().unwrap();
+        for name in names {
+            if let Some(freed) = rt.get_mut(name).and_then(|r| r.freed.as_mut()) {
+                freed.seen = true;
+            }
+        }
+    }
+
+    /// Measure memory and enforce the budget now, not at the next sample: it has changed.
+    pub async fn check_memory(self: &Arc<Self>) {
+        self.rt.lock().unwrap().values_mut().filter_map(|r| r.freed.as_mut()).for_each(|f| f.seen = true);
+        self.sample_memory().await;
+        self.enforce_budget().await;
+    }
+
     /// Mark services with an established connection on their port as used.
     async fn mark_traffic(&self) {
         let Some(ports) = memory::busy_ports().await else {
@@ -1451,8 +1961,8 @@ impl Core {
         let now = Instant::now();
         let mut rt = self.rt.lock().unwrap();
         for svc in cfg.services.values() {
-            if let (Some(p), Some(r)) = (svc.port, rt.get_mut(&svc.name))
-                && ports.contains(&p)
+            if let Some(r) = rt.get_mut(&svc.name)
+                && r.live(svc).port.is_some_and(|p| ports.contains(&p))
                 && matches!(r.state, State::Running | State::Starting)
             {
                 r.last_used = Some(now);
@@ -1466,30 +1976,29 @@ impl Core {
     /// `docker stats` (only when one is active) and one `compose ps` per compose file.
     async fn sample_memory(&self) {
         let cfg = self.config();
-        let active: Vec<(String, Kind, Option<u32>)> = {
+        let active: Vec<(Service, Option<u32>)> = {
             let rt = self.rt.lock().unwrap();
             cfg.services
                 .values()
-                .filter_map(|s| rt.get(&s.name).filter(|r| is_active(r.state)).map(|r| (s.name.clone(), s.kind, r.pid)))
+                .filter_map(|s| rt.get(&s.name).filter(|r| is_active(r.state)).map(|r| (r.live(s).clone(), r.pid)))
                 .collect()
         };
         let mut measured: HashMap<String, u64> = HashMap::new();
-        if active.iter().any(|(_, k, pid)| *k == Kind::Process && pid.is_some())
+        if active.iter().any(|(s, pid)| s.kind == Kind::Process && pid.is_some())
             && let Some(rows) = memory::process_table().await
         {
-            for (name, _, pid) in &active {
+            for (svc, pid) in &active {
                 if let Some(pid) = pid {
-                    measured.insert(name.clone(), memory::tree_bytes(&rows, *pid));
+                    measured.insert(svc.name.clone(), memory::tree_bytes(&rows, *pid));
                 }
             }
         }
-        if active.iter().any(|(_, k, _)| *k != Kind::Process)
+        if active.iter().any(|(s, _)| s.kind != Kind::Process)
             && let Ok(stats) = docker::stats().await
         {
             let mut ids: HashMap<std::path::PathBuf, Option<HashMap<String, Vec<String>>>> = HashMap::new();
-            for (name, kind, _) in &active {
-                let svc = &cfg.services[name];
-                let bytes = match kind {
+            for (svc, _) in &active {
+                let bytes = match svc.kind {
                     Kind::Docker => memory::container_bytes(&stats, svc.container.as_deref().unwrap_or_default()),
                     Kind::Compose => {
                         let Some(file) = &svc.compose_file else { continue };
@@ -1502,7 +2011,7 @@ impl Core {
                     Kind::Process => continue,
                 };
                 if let Some(b) = bytes {
-                    measured.insert(name.clone(), b);
+                    measured.insert(svc.name.clone(), b);
                 }
             }
         }
@@ -1522,7 +2031,7 @@ impl Core {
             Kind::Process => self.with_rt(&svc.name, |r| r.logs.tail(n, re)),
             Kind::Docker | Kind::Compose => {
                 let fetch = if re.is_some() { 5000 } else { n };
-                match docker::logs(svc, fetch, None).await {
+                match docker::logs(&self.live(svc), fetch, None).await {
                     Ok(text) => logs::tail_text(&text, n, re),
                     Err(e) => vec![format!("(could not read docker logs: {e})")],
                 }
@@ -1542,30 +2051,39 @@ impl Core {
         });
         let core = self.clone();
         tokio::spawn(async move {
+            let mut tick = tokio::time::interval(MEM_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                core.sample_memory().await;
-                core.enforce_budget().await;
-                tokio::time::sleep(MEM_EVERY).await;
+                tokio::select! {
+                    _ = tick.tick() => {
+                        core.sample_memory().await;
+                        core.enforce_budget().await;
+                    }
+                    _ = core.measure.notified() => {
+                        tokio::time::sleep(MEASURE_AFTER).await;
+                        core.sample_memory().await;
+                    }
+                }
             }
         });
     }
 
     async fn poll(self: &Arc<Self>) {
         let cfg = self.config();
+        let live: Vec<Service> = cfg.services.values().map(|s| self.live(s)).collect();
         let mut set = JoinSet::new();
-        for svc in cfg.services.values() {
+        for svc in &live {
             if let Some(p) = svc.port {
-                let name = svc.name.clone();
                 let container = svc.kind != Kind::Process;
-                let epoch = self.with_rt(&name, |r| r.op_epoch);
+                let look = self.with_rt(&svc.name, |r| r.look());
                 set.spawn(async move {
                     let open = if container { health::port_serving(p).await } else { health::port_open(p).await };
-                    (name, open, epoch)
+                    (look, p, open)
                 });
             }
         }
         let mut compose_files = BTreeMap::new();
-        for svc in cfg.services.values() {
+        for svc in &live {
             match svc.kind {
                 Kind::Docker => self.refresh_container(svc).await,
                 Kind::Compose => {
@@ -1577,36 +2095,45 @@ impl Core {
             }
         }
         for (file, svcs) in compose_files {
-            let epochs: Vec<u64> = svcs.iter().map(|s| self.with_rt(&s.name, |r| r.op_epoch)).collect();
+            let looks: Vec<_> = svcs.iter().map(|s| self.with_rt(&s.name, |r| r.look())).collect();
             let states = docker::compose_ps(&file).await;
-            for (svc, epoch) in svcs.into_iter().zip(epochs) {
+            for (svc, look) in svcs.into_iter().zip(looks) {
                 let st = states.as_ref().map(|m| m.get(svc.compose_service.as_deref().unwrap_or_default()).cloned());
-                self.apply_container_state(svc, st.map_err(Clone::clone), epoch, true);
+                self.apply_container_state(svc, st.map_err(Clone::clone), look, true);
             }
         }
-        while let Some(Ok((name, open, epoch))) = set.join_next().await {
-            self.with_rt(&name, |r| {
+        let mut held = Vec::new();
+        while let Some(Ok(((name, epoch), port, open))) = set.join_next().await {
+            let idle = self.with_named(&name, |r| {
                 if r.op_epoch == epoch {
                     r.port_open = open;
+                    if open || r.state != State::Running {
+                        r.closed_since = None;
+                    } else {
+                        r.closed_since.get_or_insert_with(Instant::now);
+                    }
                 }
+                open && !is_active(r.state)
             });
+            held.extend((idle == Some(true)).then_some(port));
         }
+        self.look_up_holders(&held).await;
     }
 
     async fn refresh_container(&self, svc: &Service) {
-        let epoch = self.with_rt(&svc.name, |r| r.op_epoch);
+        let look = self.with_rt(&svc.name, |r| r.look());
         let st = Self::container_state(svc).await;
-        self.apply_container_state(svc, st, epoch, true);
+        self.apply_container_state(svc, st, look, true);
     }
 
     /// Apply a sampled container state. Skipped while a start holds the service's
-    /// lock (`from_poll`), or when an operation changed the state since `epoch`.
-    fn apply_container_state(&self, svc: &Service, st: Result<Option<docker::CState>, String>, epoch: u64, from_poll: bool) {
+    /// lock (`from_poll`), or when an operation changed the state since the [`Runtime::look`].
+    fn apply_container_state(&self, svc: &Service, st: Result<Option<docker::CState>, String>, look: (Arc<Mutex<String>>, u64), from_poll: bool) {
         if from_poll && self.start_lock(&svc.name).try_lock().is_err() {
             return;
         }
-        self.with_rt(&svc.name, |r| {
-            if r.op_epoch != epoch || matches!(r.state, State::Starting | State::Stopping) {
+        self.with_named(&look.0, |r| {
+            if r.op_epoch != look.1 || matches!(r.state, State::Starting | State::Stopping) {
                 return;
             }
             match st {
@@ -1630,6 +2157,8 @@ impl Core {
                     };
                     if r.state != State::Running {
                         r.state = State::Running;
+                        r.ran = Some(svc.clone());
+                        r.freed = None;
                         r.error = None;
                         r.stop_requested = false;
                         r.started_at.get_or_insert_with(SystemTime::now);
@@ -1761,7 +2290,7 @@ mod tests {
         "#
         ));
         let r = c.start("api").await.unwrap();
-        if r.iter().any(|x| x.line.contains("already in use")) {
+        if r.iter().any(|x| x.line.contains("is in use by")) {
             panic!("{:?}\n{}\n{}", r, who_listens(p1), who_listens(p2));
         }
         let lines: Vec<&str> = r.iter().map(|x| x.line.as_str()).collect();
@@ -1814,6 +2343,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_counts_while_a_service_waits_to_start() {
+        let c = core(
+            "[services.db]\ncmd = \"sleep 0.5; echo up; exec sleep 300\"\nready = { log = \"up\" }\nstop_timeout = 1\n\
+             [services.web]\ncmd = \"exec sleep 300\"\nneeds = [\"db\"]\nstop_timeout = 1\n",
+        );
+        for one in [true, false] {
+            let start = {
+                let c = c.clone();
+                let web = ["web".to_string()];
+                tokio::spawn(async move { if one { c.start_as("web", Caller::User).await } else { c.start_many_as(&web, Caller::User).await } })
+            };
+            until("db", 5, || c.state_of("db") == State::Starting).await;
+            let shown = || c.snapshot().services.into_iter().find(|s| s.name == "web").unwrap().state;
+            assert_eq!((shown(), c.state_of("web")), (State::Starting, State::Stopped));
+            c.stop("web").await.unwrap();
+            assert_eq!(shown(), State::Stopped);
+            let r = start.await.unwrap().unwrap();
+            assert_eq!(r.last().unwrap().line, "failed web: stopped before it was ready");
+            assert_eq!((c.state_of("db"), shown()), (State::Running, State::Stopped));
+            c.stop("db").await.unwrap();
+        }
+        // Stop all is for what waits too.
+        let start = {
+            let c = c.clone();
+            tokio::spawn(async move { c.start_all_as(Caller::User).await })
+        };
+        until("db", 5, || c.state_of("db") == State::Starting).await;
+        assert_eq!(c.stop_all().await.len(), 2);
+        start.await.unwrap().unwrap();
+        assert!(c.snapshot().services.iter().all(|s| s.state == State::Stopped));
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_cancel_a_start_that_waits_for_the_service() {
+        let c = core(
+            "[services.a]\ncmd = \"sleep 2; echo up; exec sleep 300\"\nready = { log = \"up\" }\nstop_timeout = 1\n\
+             [services.db]\ncmd = \"exec sleep 300\"\nstop_timeout = 1\n\
+             [services.web]\ncmd = \"exec sleep 300\"\nneeds = [\"a\", \"db\"]\nstop_timeout = 1\n",
+        );
+        let start = {
+            let c = c.clone();
+            tokio::spawn(async move { c.start_as("web", Caller::User).await })
+        };
+        until("a", 5, || c.state_of("a") == State::Starting).await;
+        assert!(c.restart_as("db", Caller::User).await.unwrap()[0].ok);
+        assert_eq!(c.state_of("a"), State::Starting, "web still waits");
+        // Nor one that waits for the service to be ready.
+        assert!(c.restart_as("a", Caller::User).await.unwrap()[0].ok);
+        let r = start.await.unwrap().unwrap();
+        assert!(r.iter().all(|r| r.ok), "{:?}", lines(&r));
+        assert_eq!(c.state_of("web"), State::Running);
+        assert_eq!(c.with_rt("a", |r| r.logs.tail(50, None).iter().filter(|l| l.contains("── start (")).count()), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stop_of_what_a_batch_needs_is_not_undone_by_the_batch() {
+        let c = core(
+            "[services.a]\ncmd = \"sleep 1; echo up; exec sleep 300\"\nready = { log = \"up\" }\nstop_timeout = 1\n\
+             [services.db]\ncmd = \"exec sleep 300\"\nstop_timeout = 1\n\
+             [services.web]\ncmd = \"exec sleep 300\"\nneeds = [\"db\"]\n",
+        );
+        // It has not started yet, or it runs already.
+        for running in [false, true] {
+            if running {
+                assert!(c.start("db").await.unwrap()[0].ok);
+            }
+            let batch = {
+                let c = c.clone();
+                tokio::spawn(async move { c.start_all_as(Caller::User).await })
+            };
+            until("a", 5, || c.state_of("a") == State::Starting).await;
+            c.stop("db").await.unwrap();
+            let r = lines(&batch.await.unwrap().unwrap());
+            assert_eq!(r, ["ok a", "failed db: stopped before it was ready", "failed web: not started: db was stopped"]);
+            assert_eq!(["a", "db", "web"].map(|n| c.state_of(n)), [State::Running, State::Stopped, State::Stopped]);
+            c.stop("a").await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_never_shows_as_stopped_and_can_be_stopped() {
+        let c = core("[services.web]\ncmd = \"exec sleep 300\"\nstop_timeout = 1\n[services.stubborn]\ncmd = \"trap '' TERM; echo up; while true; do sleep 1; done\"\nready = { log = \"up\" }\nstop_timeout = 1\n[groups]\nall = [\"stubborn\", \"web\"]\n");
+        assert!(c.start("web").await.unwrap()[0].ok);
+        let restart = {
+            let c = c.clone();
+            tokio::spawn(async move { c.restart_as("web", Caller::User).await })
+        };
+        let shown = |name: &str| c.snapshot().services.into_iter().find(|s| s.name == name).unwrap().state;
+        let mut seen = Vec::new();
+        while !restart.is_finished() {
+            seen.push(shown("web"));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        seen.dedup();
+        assert!(restart.await.unwrap().unwrap()[0].ok);
+        assert!(seen.contains(&State::Stopping) && !seen.contains(&State::Stopped), "{seen:?}");
+        // Two at once do not cancel each other.
+        let _ = tokio::join!(c.restart_as("web", Caller::User), c.restart_as("web", Caller::User));
+        assert_eq!(shown("web"), State::Running);
+        c.stop("web").await.unwrap();
+        assert_eq!(shown("web"), State::Stopped);
+        // One that is stopped while its restart stops it stays stopped.
+        assert!(c.start("stubborn").await.unwrap()[0].ok);
+        let restart = |name: &'static str| {
+            let c = c.clone();
+            tokio::spawn(async move { c.restart_as(name, Caller::User).await })
+        };
+        let r = restart("stubborn");
+        until("the stop", 5, || c.state_of("stubborn") == State::Stopping).await;
+        c.stop("stubborn").await.unwrap();
+        assert_eq!(r.await.unwrap().unwrap()[0].line, "failed stubborn: stopped before it was ready");
+        assert_eq!(shown("stubborn"), State::Stopped);
+        // So does one in a group while another one is stopped, and it shows that all the time.
+        assert!(c.start("all").await.unwrap().iter().all(|r| r.ok));
+        let r = restart("all");
+        until("the stop", 5, || c.state_of("stubborn") == State::Stopping).await;
+        let e = c.rename("web", "site", || unreachable!()).await.unwrap_err();
+        assert!(e.to_string().contains("Rename it when that is done"), "{e}");
+        c.stop("web").await.unwrap();
+        while !r.is_finished() {
+            assert_eq!(shown("web"), State::Stopped);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!((shown("stubborn"), shown("web")), (State::Running, State::Stopped));
+    }
+
+    #[tokio::test]
     async fn stop_during_start_cancels_it() {
         let marker = format!("pk-cancel-{}", std::process::id());
         let c = core(&format!(
@@ -1842,7 +2498,7 @@ mod tests {
         assert!(c.stop("web").await.unwrap()[0].ok);
         let _taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         let r = c.start("web").await.unwrap();
-        assert!(r[0].line.contains("already in use"), "{}", r[0].line);
+        assert!(r[0].line.contains("is in use by"), "{}", r[0].line);
         assert_eq!(c.state_of("web"), State::Failed);
     }
 
@@ -1886,9 +2542,34 @@ mod tests {
         let r = c.start("web").await.unwrap();
         assert!(r[0].ok, "{:?}", r);
         std::fs::write(&path, "[services.other]\ncmd = \"true\"\n").unwrap();
-        let notes = c.reload().await.unwrap();
-        assert_eq!(notes, ["stopped web: removed from config"]);
+        let done = c.reload().await.unwrap();
+        assert_eq!(done.notes, ["stopped web: removed from config"]);
+        assert_eq!(done.stopped, ["web"]);
         assert!(!health::port_open(port).await);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn removing_a_service_cancels_its_start() {
+        let dir = std::env::temp_dir().join(format!("pk-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let other = "[services.other]\ncmd = \"true\"\n";
+        let slow = format!("{other}[services.slow]\ncmd = \"exec sleep 300\"\nready = {{ log = \"never\", timeout = 30 }}\n");
+        std::fs::write(&path, &slow).unwrap();
+        let c = Reaper(Core::new(Config::load(&path).unwrap()));
+        let start = {
+            let c = c.0.clone();
+            tokio::spawn(async move { c.start_as("slow", Caller::User).await })
+        };
+        until("the start", 5, || c.state_of("slow") == State::Starting).await;
+        std::fs::write(&path, other).unwrap();
+        let begun = Instant::now();
+        let done = c.reload().await.unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(5), "it waited for the start: {:?}", begun.elapsed());
+        assert_eq!((done.notes, done.stopped), (vec!["stopped slow: removed from config".to_string()], vec!["slow".to_string()]));
+        assert_eq!(lines(&start.await.unwrap().unwrap()), ["failed slow: stopped before it was ready"]);
+        assert!(c.rt.lock().unwrap().get("slow").is_none(), "nothing of it is left");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1917,7 +2598,7 @@ mod tests {
         assert_eq!(snap.groups.keys().collect::<Vec<_>>(), ["all"]);
         assert!(c.start_as("secret-db", a).await.is_err());
         assert!(c.start_as("hidden", a).await.is_err());
-        assert!(c.logs_as("secret-db", 5, None, a).await.is_err());
+        assert!(c.logs_as("secret-db", 5, None, a, false).await.is_err());
         // Starting a visible service still starts what it needs, without naming it.
         let r = c.start_as("api", a).await.unwrap();
         assert_eq!(r.iter().map(|x| x.line.as_str()).collect::<Vec<_>>(), [format!("ok api :{p2}")]);
@@ -1935,7 +2616,434 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let c = core(&format!("[services.web]\ncmd = \"sleep 5\"\nport = {port}\n"));
         let r = c.start("web").await.unwrap();
-        assert!(r[0].line.contains("already in use"), "{}", r[0].line);
+        assert!(r[0].line.contains("is in use by"), "{}", r[0].line);
+    }
+
+    // ---- what the app shows and changes --------------------------------------------
+
+    #[tokio::test]
+    async fn a_group_stop_keeps_what_a_running_group_uses() {
+        let quick = "cmd = \"echo up; exec sleep 300\"\nready = { log = \"up\" }\n";
+        let services = ["blog", "cms", "db", "redis", "shop", "mock"].map(|n| format!("[services.{n}]\n{quick}")).concat();
+        let c = core(&format!(
+            "{services}[services.api]\n{quick}needs = [\"db\", \"redis\"]\n\
+             [groups]\nblogs = [\"blog\", \"cms\", \"db\"]\nshops = [\"shop\", \"api\", \"db\", \"redis\"]\npay = [\"api\", \"mock\"]\n",
+        ));
+        let kept = |g: &str| {
+            let keeps = c.snapshot().keeps;
+            keeps.get(g).into_iter().flatten().map(|k| format!("{}: {}", k.name, k.by.join(", "))).collect::<Vec<_>>()
+        };
+        c.start("shops").await.unwrap();
+        assert!(kept("shops").is_empty(), "nothing outside the group runs");
+        assert_eq!(kept("blogs"), ["db: shops"]);
+        c.start("blog").await.unwrap();
+        assert_eq!(kept("shops"), ["db: blogs"]);
+        c.start("mock").await.unwrap();
+        // The api is kept for pay, and so is what it needs.
+        assert_eq!(kept("shops"), ["api: pay", "db: blogs, pay", "redis: pay"]);
+        let r = c.stop("shops").await.unwrap();
+        assert_eq!(lines(&r), ["ok shop", "kept api: pay uses it", "kept db: blogs, pay use it", "kept redis: pay uses it"]);
+        assert_eq!(r[2].kept_for, ["blogs", "pay"]);
+        assert_eq!(c.state_of("db"), State::Running);
+
+        // Groups stopped together do not keep anything for each other.
+        let names = |n: &[&str]| n.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        c.start("shop").await.unwrap();
+        let r = c.stop_many_as(&names(&["shops", "pay"]), Caller::User).await.unwrap();
+        assert_eq!(lines(&r).last().unwrap(), "kept db: blogs uses it");
+        assert_eq!(c.state_of("api"), State::Stopped);
+        // A service that is named is stopped, whoever uses it.
+        let r = c.stop_many_as(&names(&["shops", "db"]), Caller::User).await.unwrap();
+        assert!(r.iter().all(|r| r.kept_for.is_empty()));
+        assert_eq!(c.state_of("db"), State::Stopped);
+        // One stopped with the group no longer uses anything.
+        c.start_many_as(&names(&["blogs", "api"]), Caller::User).await.unwrap();
+        let r = c.stop_many_as(&names(&["blogs", "api", "redis"]), Caller::User).await.unwrap();
+        assert!(r.iter().all(|r| r.kept_for.is_empty()), "{:?}", lines(&r));
+        assert_eq!(c.state_of("db"), State::Stopped);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_stops_a_group_leaves_what_a_hidden_service_still_uses() {
+        let c = core(
+            "[services.db]\ncmd = \"exec sleep 300\"\n[services.worker]\ncmd = \"exec sleep 300\"\nneeds = [\"db\"]\nai = false\n\
+             [groups]\na = [\"db\", \"worker\"]\nb = [\"db\", \"worker\"]\n",
+        );
+        c.start("a").await.unwrap();
+        // The worker, which the agent cannot stop, goes on in the other group.
+        assert_eq!(lines(&c.stop_as("a", Caller::Agent).await.unwrap()), ["kept db: b uses it"]);
+        assert_eq!((c.state_of("db"), c.state_of("worker")), (State::Running, State::Running));
+        assert!(c.stop("a").await.unwrap().iter().all(|r| r.kept_for.is_empty()), "nothing else of b runs");
+        assert_eq!(c.state_of("db"), State::Stopped);
+    }
+
+    #[tokio::test]
+    async fn a_hidden_service_that_has_the_port_is_not_named_where_agents_read() {
+        let port = free_port();
+        let c = core(&format!(
+            "[services.vault]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\nai = false\n\
+             [services.web]\ncmd = \"true\"\nport = {port}\n",
+        ));
+        c.start("vault").await.unwrap();
+        for caller in [Caller::Agent, Caller::User] {
+            let r = c.start_as("web", caller).await.unwrap();
+            assert_eq!(r[0].line, format!("failed web: port {port} is in use by another program"));
+        }
+        assert!(!c.logs("web", 50, None).await.unwrap().concat().contains("vault"));
+        // At once, not from the next poll on.
+        let holder = |caller| c.snapshot_as(caller).services.into_iter().find(|s| s.name == "web").unwrap().held_by.unwrap();
+        assert_eq!((holder(Caller::User).name.as_str(), holder(Caller::Agent).name.as_str()), ("vault", ""));
+    }
+
+    /// A core of a config file in a folder of its own, with a saved session.
+    fn core_of_file(test: &str, toml: &str) -> (Reaper, std::path::PathBuf) {
+        let session = session_path(test);
+        let path = session.with_file_name("config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, toml).unwrap();
+        let s = Session::open_at(&session, &path).unwrap();
+        (Reaper(Core::with_session(Config::load(&path).unwrap(), s)), path)
+    }
+
+    #[tokio::test]
+    async fn a_running_service_is_renamed_without_a_restart() {
+        let (c, path) = core_of_file(
+            "rename",
+            "[services.api]\ncmd = \"echo first; sleep 1; echo second; exec sleep 300\"\nready = { log = \"first\" }\n\
+             [services.web]\ncmd = \"exec sleep 300\"\nneeds = [\"api\"]\n[groups]\ng = [\"api\", \"web\"]\nh = [\"api\"]\n",
+        );
+        c.start("api").await.unwrap();
+        c.set_favourite("api", true).unwrap();
+        c.list_under("api", "h").unwrap();
+        let pid = c.with_rt("api", |r| r.pid).unwrap();
+        let rename = async |old: &str, new: &str| {
+            let (main, o, n) = (path.clone(), old.to_string(), new.to_string());
+            c.rename(old, new, move || crate::service_edit::rename_service(&main, &o, &n)).await
+        };
+        rename("api", "shop-api").await.unwrap();
+        let snap = c.snapshot();
+        let of = |n: &str| snap.services.iter().find(|s| s.name == n).unwrap();
+        assert_eq!((of("shop-api").state, of("shop-api").pid, of("shop-api").changed), (State::Running, Some(pid), false));
+        assert_eq!(of("web").needs, ["shop-api"]);
+        assert_eq!((snap.favourites, snap.listed.get("shop-api").map(String::as_str)), (vec!["shop-api".to_string()], Some("h")));
+        assert_eq!(wanted(c.session.file_path().unwrap()), ["shop-api"]);
+        assert_eq!(saved(c.session.file_path().unwrap()).processes["shop-api"].pid, pid);
+        // What the process says later, and its end, are found under the new name.
+        let logs = || c.with_rt("shop-api", |r| r.logs.tail(10, None));
+        until("the second line", 5, || logs().iter().any(|l| l == "second")).await;
+        assert!(c.stop("shop-api").await.unwrap()[0].ok);
+        assert!(!proc::group_alive(pid));
+        assert_eq!(c.state_of("shop-api"), State::Stopped);
+        assert!(!c.rt.lock().unwrap().contains_key("api"), "nothing is left under the old name");
+
+        // A name that is taken, and a service that is starting.
+        assert!(rename("shop-api", "web").await.unwrap_err().to_string().contains("Another service is called web."));
+        let _start = c.fly(&["web".to_string()]);
+        assert!(rename("web", "site").await.unwrap_err().to_string().contains("Rename it when that is done"));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// Rename `old` in the config file at `path`, which takes a while.
+    fn renaming(c: &Arc<Core>, path: &std::path::Path, old: &'static str, new: &'static str) -> tokio::task::JoinHandle<Result<Edited>> {
+        let (c, path) = (c.clone(), path.to_path_buf());
+        let write = move || {
+            std::thread::sleep(Duration::from_millis(300));
+            crate::service_edit::rename_service(&path, old, new)
+        };
+        tokio::spawn(async move { c.rename(old, new, write).await })
+    }
+
+    #[tokio::test]
+    async fn a_stop_of_several_finds_each_by_its_name_and_leaves_one_started_since() {
+        let (c, path) = core_of_file(
+            "stop-order",
+            "[services.app]\ncmd = \"trap 'sleep 1; exit 0' TERM; echo up; while true; do sleep 0.1; done\"\nready = { log = \"up\" }\n\
+             needs = [\"web\"]\n[services.web]\ncmd = \"exec sleep 300\"\n[groups]\ng = [\"app\", \"web\"]\n",
+        );
+        for all in [true, false] {
+            for again in [false, true] {
+                assert!(c.start("app").await.unwrap().iter().all(|r| r.ok));
+                let pid = c.with_rt("web", |r| r.pid);
+                let stop = {
+                    let c = c.clone();
+                    tokio::spawn(async move { if all { c.stop_all().await } else { c.stop("g").await.unwrap() } })
+                };
+                until("the first stop", 5, || c.state_of("app") == State::Stopping).await;
+                if again {
+                    assert_eq!(lines(&c.start("web").await.unwrap()), ["ok web (already running)"]);
+                    assert_eq!(lines(&stop.await.unwrap()), ["ok app", "kept web: it was started again"]);
+                    assert_eq!((c.state_of("web"), c.with_rt("web", |r| r.pid)), (State::Running, pid));
+                } else {
+                    let e = renaming(&c, &path, "web", "site").await.unwrap().unwrap_err();
+                    assert!(e.to_string().contains("Rename it when that is done"), "{e}");
+                    assert_eq!(lines(&stop.await.unwrap()), ["ok app", "ok web"]);
+                    assert_eq!(c.state_of("web"), State::Stopped);
+                }
+                assert_eq!(c.session.is_wanted("web"), again);
+            }
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn what_comes_during_a_rename_finds_the_new_name() {
+        let (c, path) = core_of_file("rename-meanwhile", "[services.a]\ncmd = \"exec sleep 300\"\n[groups]\ng = [\"a\"]\n");
+        let shown = || c.snapshot().services.into_iter().map(|s| (s.name, s.state)).collect::<Vec<_>>();
+        for (op, old, new, state) in
+            [("start", "a", "b", State::Running), ("restart", "b", "c", State::Running), ("stop", "c", "a", State::Stopped)]
+        {
+            let (before, pid) = (c.snapshot().revision, c.with_rt(old, |r| r.pid));
+            let rename = renaming(&c, &path, old, new);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(shown()[0].0, old, "{op}");
+            let done = match op {
+                "start" => c.start("g").await,
+                "restart" => c.restart_as("g", Caller::User).await,
+                _ => c.stop("g").await,
+            };
+            assert!(done.unwrap().iter().all(|r| r.ok && r.name == new), "{op}");
+            rename.await.unwrap().unwrap();
+            assert_eq!(shown(), [(new.to_string(), state)], "{op}");
+            assert_eq!(c.session.is_wanted(new), state == State::Running, "{op}");
+            assert!(c.snapshot().revision > before && c.with_rt(new, |r| r.pid) != pid, "{op}");
+            assert_eq!(c.rt.lock().unwrap().keys().collect::<Vec<_>>(), [new], "{op}");
+        }
+        // By the old name there is nothing to start now, and nothing that seems to.
+        let rename = renaming(&c, &path, "a", "b");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(c.start("a").await.unwrap_err().to_string(), "unknown service or group 'a'");
+        rename.await.unwrap().unwrap();
+        assert_eq!(shown(), [("b".to_string(), State::Stopped)]);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_name_that_was_removed_is_free_once_its_service_has_ended() {
+        let text = "[services.a]\ncmd = \"exec sleep 300\"\n[services.b]\nready = { log = \"up\" }\n\
+                    cmd = \"trap 'sleep 0.5; exit 0' TERM; echo up; while true; do sleep 0.1; done\"\n";
+        let (c, path) = core_of_file("rename-removed", text);
+        assert!(c.start_all_as(Caller::User).await.unwrap().iter().all(|r| r.ok));
+        let (pid, old_pid) = (c.with_rt("a", |r| r.pid).unwrap(), c.with_rt("b", |r| r.pid).unwrap());
+        let (old, whole) = (c.with_rt("b", |r| r.name.clone()), c.config());
+        c.set_favourite("b", true).unwrap();
+        // Gone from the config, but not ended: as when it survives its stop, or a start of
+        // it is still to back out.
+        let mut without = (*whole).clone();
+        without.services.remove("b");
+        c.set_config(without.clone());
+        std::fs::write(&path, &text[..text.find("[services.b]").unwrap()]).unwrap();
+        let refused = |r: Result<Edited>| assert!(r.unwrap_err().to_string().contains("b that was removed has not stopped yet"));
+        refused(renaming(&c, &path, "a", "b").await.unwrap());
+        // Gone from the file, which has not been read again: it ends first.
+        c.set_config((*whole).clone());
+        renaming(&c, &path, "a", "b").await.unwrap().unwrap();
+        assert!(!proc::group_alive(old_pid) && proc::group_alive(pid));
+        assert_eq!(c.config().services.keys().collect::<Vec<_>>(), ["b"]);
+        assert_eq!(saved(c.session.file_path().unwrap()).processes.into_iter().map(|(n, p)| (n, p.pid)).collect::<Vec<_>>(), [("b".to_string(), pid)]);
+        // What comes late from the old one is not about the new one, nor is its star.
+        assert!(c.with_named(&old, |r| r.state).is_none() && c.listing.starred().is_empty());
+        assert_eq!(c.with_rt("b", |r| (r.state, r.pid)), (State::Running, Some(pid)));
+        let _start = c.fly(&["a".to_string()]);
+        let r = renaming(&c, &path, "b", "a").await.unwrap();
+        assert!(r.unwrap_err().to_string().contains("a that was removed has not stopped yet"));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn the_config_that_is_read_last_stays() {
+        let text = "[services.db]\ncmd = \"trap '' TERM; echo up; while true; do sleep 0.1; done\"\nready = { log = \"up\" }\nstop_timeout = 1\n\
+                    [services.web]\ncmd = \"exec sleep 300\"\n";
+        let (c, path) = core_of_file("reload-order", text);
+        let names = || c.config().services.keys().cloned().collect::<Vec<_>>();
+        for rename in [false, true] {
+            assert!(c.start_all_as(Caller::User).await.unwrap().iter().all(|r| r.ok));
+            // A reload that takes a while, as it stops what is gone from the file.
+            std::fs::write(&path, &text[text.find("[services.web]").unwrap()..]).unwrap();
+            let slow = {
+                let c = c.clone();
+                tokio::spawn(async move { c.reload().await })
+            };
+            until("the stop", 5, || c.state_of("db") == State::Stopping).await;
+            if rename {
+                let pid = c.with_rt("web", |r| r.pid);
+                renaming(&c, &path, "web", "site").await.unwrap().unwrap();
+                assert_eq!((names(), c.with_rt("site", |r| r.pid)), (vec!["site".to_string()], pid));
+            } else {
+                std::fs::write(&path, text).unwrap();
+                c.reload().await.unwrap();
+                assert_eq!(names(), ["db", "web"]);
+            }
+            assert_eq!(slow.await.unwrap().unwrap().stopped, ["db"]);
+            assert_eq!(names().len(), if rename { 1 } else { 2 });
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_failure_says_what_the_program_said() {
+        let c = core(
+            "[services.a]\ncmd = \"echo 'Error: no key' >&2; exit 1\"\n[services.b]\ncmd = \"echo 'Error: no key'; exec sleep 300\"\nready = { log = \"up\", timeout = 1 }\n",
+        );
+        let said = |n: &str| c.snapshot().services.into_iter().find(|s| s.name == n).map(|s| (s.error, s.cause)).unwrap();
+        c.start("a").await.unwrap();
+        assert_eq!(said("a"), (Some("exited with code 1 during startup".into()), Some("no key".into())));
+        // It did not end by itself: what it logged is not why.
+        c.start("b").await.unwrap();
+        let (error, cause) = said("b");
+        assert!(error.unwrap().starts_with("not ready after 1s"));
+        assert_eq!(cause, None);
+        // Nor when a later start does not get as far as running it.
+        c.with_rt("a", |r| (r.logs_from, r.died) = (r.logs.next_seq(), false));
+        assert_eq!(said("a").1, None);
+    }
+
+    #[tokio::test]
+    async fn what_waits_for_its_turn_is_shown_as_starting_and_can_be_stopped() {
+        let c = core(
+            "[services.db]\ncmd = \"sleep 0.6; echo up; exec sleep 300\"\nready = { log = \"up\" }\n\
+             [services.api]\ncmd = \"exec sleep 300\"\nneeds = [\"db\"]\n[services.web]\ncmd = \"exec sleep 300\"\nneeds = [\"db\"]\n",
+        );
+        // In the order of their names: api, db, web.
+        let states = || c.snapshot().services.iter().map(|s| s.state).collect::<Vec<_>>();
+        let batch = {
+            let c = c.0.clone();
+            tokio::spawn(async move { c.start_many_as(&["api".into(), "web".into()], Caller::User).await })
+        };
+        until("all three starting", 5, || states() == [State::Starting; 3]).await;
+        assert_eq!(c.state_of("web"), State::Stopped, "its turn has not come");
+        c.stop("web").await.unwrap();
+        assert_eq!(states(), [State::Starting, State::Starting, State::Stopped]);
+        batch.await.unwrap().unwrap();
+        assert_eq!(states(), [State::Running, State::Running, State::Stopped]);
+        // What is not started, because of a failure say, does not wait for ever.
+        c.stop_all().await;
+        let names = ["web".to_string()];
+        c.want(&names);
+        let queue = c.queue(&names);
+        assert_eq!(states(), [State::Stopped, State::Stopped, State::Starting]);
+        drop(queue);
+        assert_eq!(states(), [State::Stopped; 3]);
+    }
+
+    #[tokio::test]
+    async fn an_old_failure_is_not_shown_once_what_it_needs_is_what_failed() {
+        let flag = session_path("old-failure");
+        std::fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        let c = core(&format!(
+            "[services.db]\ncmd = \"[ -e '{}' ] && exit 1; exec sleep 300\"\n[services.web]\ncmd = \"exit 1\"\nneeds = [\"db\"]\n",
+            flag.display()
+        ));
+        assert!(!c.start("web").await.unwrap().last().unwrap().ok);
+        assert_eq!((c.state_of("db"), c.state_of("web")), (State::Running, State::Failed));
+        c.stop("db").await.unwrap();
+        std::fs::write(&flag, "").unwrap();
+        for alone in [true, false] {
+            // Stopping what it needs stopped it too, so it fails by itself once more.
+            c.with_rt("web", |r| (r.state, r.error) = (State::Failed, Some("exited with code 1".into())));
+            let r = if alone { c.start("web").await } else { c.start_many_as(&["web".into()], Caller::User).await };
+            assert!(!r.unwrap().last().unwrap().ok);
+            let web = &c.snapshot().services[1];
+            assert_eq!((c.state_of("db"), web.state, web.error.as_deref()), (State::Failed, State::Stopped, None));
+        }
+        std::fs::remove_dir_all(flag.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_changed_service_says_so_until_its_next_start() {
+        let (p1, p2) = (free_port(), free_port());
+        let toml = |port: u16, idle: &str| {
+            format!("[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\n[services.idle]\ncmd = \"{idle}\"\n")
+        };
+        let (c, path) = core_of_file("changed", &toml(p1, "true"));
+        let changed = || c.snapshot().services.iter().filter(|s| s.changed).map(|s| s.name.clone()).collect::<Vec<_>>();
+        c.start("web").await.unwrap();
+        assert!(changed().is_empty());
+        let before = c.snapshot().revision;
+        std::fs::write(&path, toml(p2, "false")).unwrap();
+        c.reload_edited().await.unwrap();
+        assert!(c.snapshot().revision > before);
+        assert_eq!(changed(), ["idle", "web"]);
+        // It still runs on the port it was started with.
+        assert_eq!(c.snapshot().services[1].port, Some(p1));
+        assert_eq!(c.before_changes("web").unwrap().port, Some(p1));
+        assert_eq!(c.before_changes("idle").unwrap().cmd.as_deref(), Some("true"));
+        // Another change: Undo still goes back to what was there first.
+        std::fs::write(&path, toml(p2, "echo")).unwrap();
+        c.reload_edited().await.unwrap();
+        assert_eq!(c.before_changes("idle").unwrap().cmd.as_deref(), Some("true"));
+        // Read again by the user: what does not run has nothing to go back to.
+        c.reload().await.unwrap();
+        assert_eq!(changed(), ["web"]);
+        assert!(c.before_changes("idle").is_none());
+        let r = c.restart_as("web", Caller::User).await.unwrap();
+        assert!(r[0].ok, "{r:?}");
+        assert!(changed().is_empty());
+        assert_eq!(c.snapshot().services[1].port, Some(p2));
+        c.stop("web").await.unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn a_port_that_is_taken_says_by_whom() {
+        let (l, shared) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), free_port());
+        let taken = l.local_addr().unwrap().port();
+        let c = core(&format!(
+            "[services.a]\ncmd = \"exec python3 -m http.server {shared} --bind 127.0.0.1\"\nport = {shared}\n\
+             [services.b]\ncmd = \"true\"\nport = {shared}\n[services.c]\ncmd = \"true\"\nport = {taken}\n[services.d]\ncmd = \"true\"\nport = {}\n",
+            free_port()
+        ));
+        c.start("a").await.unwrap();
+        c.poll().await;
+        let held = |caller| c.snapshot_as(caller).services.into_iter().map(|s| s.held_by).collect::<Vec<_>>();
+        let of = held(Caller::User);
+        assert_eq!(of[1], Some(Holder { name: "a".into(), service: true }));
+        assert!(of[2].as_ref().is_some_and(|h| !h.service), "{of:?}");
+        assert_eq!((&of[0], &of[3]), (&None, &None));
+        let r = c.start("b").await.unwrap();
+        assert_eq!(r[0].line, format!("failed b: port {shared} is in use by a"));
+        assert_eq!(c.port_holder(shared, Caller::User).await.unwrap().to_string(), "a");
+        c.stop("a").await.unwrap();
+        assert_eq!(c.port_holder(shared, Caller::User).await, None);
+        assert_eq!(Holder { name: "node".into(), service: false }.to_string(), "another program (node)");
+        assert_eq!(Holder::default().to_string(), "another program");
+    }
+
+    #[tokio::test]
+    async fn a_port_is_quiet_once_it_has_been_closed_for_a_while() {
+        let c = core(&format!("[services.a]\ncmd = \"exec sleep 300\"\nport = {}\nready = {{ log = \"\" }}\n", free_port()));
+        c.with_rt("a", |r| r.state = State::Running);
+        c.poll().await;
+        assert!(!c.snapshot().services[0].quiet, "not on the first look");
+        c.with_rt("a", |r| r.closed_since = Some(Instant::now() - QUIET_AFTER));
+        c.poll().await;
+        assert!(c.snapshot().services[0].quiet);
+    }
+
+    #[tokio::test]
+    async fn what_was_stopped_for_the_budget_is_told_until_it_is_seen_or_started() {
+        let c = core(&sleepers(&["a", "b", "c"], "[settings]\nmemory_budget_mb = 100\n"));
+        for (n, mb, ago) in [("a", 60, 300), ("b", 30, 100)] {
+            c.start(n).await.unwrap();
+            fake_use(&c, n, mb, ago);
+        }
+        c.with_rt("c", |r| r.last_mem = Some(40 * MIB));
+        c.start("c").await.unwrap();
+        let snap = c.snapshot();
+        assert_eq!((snap.memory.freed, snap.memory.freed_bytes), (vec!["a".to_string()], 60 * MIB));
+        assert!(snap.services[0].freed && !snap.services[1].freed);
+        assert!(c.snapshot_as(Caller::Agent).memory.freed.is_empty());
+        c.freed_seen(&["b".to_string()]);
+        assert_eq!(c.snapshot().memory.freed, ["a"], "another one was seen");
+        c.freed_seen(&["a".to_string()]);
+        let snap = c.snapshot();
+        assert!(snap.memory.freed.is_empty() && snap.services[0].freed, "the service still says why it is stopped");
+        c.start("a").await.unwrap();
+        assert!(!c.snapshot().services[0].freed);
+        c.stop_all().await;
+        c.with_rt("a", |r| r.freed = Some(Freed { bytes: MIB, seen: false }));
+        let names = ["a".to_string()];
+        let _queue = c.queue(&names);
+        assert!(!c.snapshot().services[0].freed, "started again, though its turn has not come");
     }
 
     // ---- session restore -------------------------------------------------------

@@ -51,7 +51,7 @@ fn names(p: &Proposal) -> Vec<&str> {
 
 /// What saving the default selection would write, loaded as PortKeep loads it.
 fn load_rendered(p: &Proposal, root: &Path) -> Config {
-    let (text, _) = p.render_into(None, &p.default_selection()).unwrap();
+    let (text, _) = p.render_into(None, &p.default_selection(), true).unwrap();
     Config::parse_str(&text, root).unwrap_or_else(|e| panic!("{e:#}\n{text}"))
 }
 
@@ -313,6 +313,40 @@ fn go_rust_and_rails() {
     assert_eq!(rails.port, Some(3100));
     assert!(rails.toml.contains("env = { PORT = \"3100\" }"));
     load_rendered(&p, &fx.root);
+}
+
+#[test]
+fn what_to_do_before_the_first_start_is_told_apart_from_guesses() {
+    let vite = r#"{"scripts": {"dev": "vite"}}"#;
+    let fx = Fixture::new(
+        "first",
+        &[
+            ("api/config/application.rb", "module Shop; end\n"),
+            ("api/bin/rails", ""),
+            ("api/config/credentials.yml.enc", "x"),
+            ("web/package.json", vite),
+            ("web/.env.example", "KEY=\n"),
+            ("site/package.json", vite),
+            ("site/.env.example", "KEY=\n"),
+            ("site/.env.local", "KEY=1\n"),
+        ],
+    );
+    let p = fx.detect();
+    assert_eq!(get(&p, "shop-api").first, ["set RAILS_MASTER_KEY before you start it"]);
+    let web = get(&p, "shop-web");
+    assert_eq!(web.first, ["make a .env from .env.example before you start it"]);
+    assert!(has_check(web, "service: make a .env") && has_check(web, "cmd: no lockfile found"), "{:?}", web.checks);
+    assert!(web.toml.contains("\n# check: make a .env from .env.example before you start it\n[services.shop-web]\n"), "{}", web.toml);
+    assert!(get(&p, "shop-site").first.is_empty());
+    load_rendered(&p, &fx.root);
+}
+
+#[test]
+fn a_script_is_the_same_however_it_is_run() {
+    for (a, b) in [("npm start", "npm run start"), ("pnpm dev", "npm run dev"), ("yarn dev", "yarn run dev"), ("bun dev", "npm run dev")] {
+        assert_eq!(plain_command(a), plain_command(b));
+    }
+    assert_ne!(plain_command("npm install"), plain_command("npm run install"));
 }
 
 #[test]
@@ -662,7 +696,7 @@ fn project_text_cannot_add_lines_to_the_toml() {
     assert_eq!(p.services.len(), 2, "{:?}", p.services);
     // A compose key that is not a plain word is left out altogether.
     assert!(p.notes.iter().any(|n| n.contains("left out: its name is not a plain word")), "{:?}", p.notes);
-    let (text, _) = p.render_into(None, &p.default_selection()).unwrap();
+    let (text, _) = p.render_into(None, &p.default_selection(), true).unwrap();
     let cfg = load_rendered(&p, &fx.root);
     assert!(cfg.services.keys().all(|n| n.starts_with("shop-")), "{:?}\n{text}", cfg.services.keys());
     assert!(text.lines().all(|l| !l.starts_with("cmd = \"touch") && !l.starts_with("cmd = 'x'")), "{text}");

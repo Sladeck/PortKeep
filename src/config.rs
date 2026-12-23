@@ -19,7 +19,7 @@ pub enum Kind {
     Compose,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ready {
     /// Wait until this TCP port accepts connections.
@@ -73,6 +73,7 @@ struct RawSettings {
     restore_on_launch: Option<Restore>,
     api_port: Option<u16>,
     discover_roots: Option<Vec<String>>,
+    appearance: Option<Appearance>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -84,12 +85,25 @@ pub enum Restore {
     Never,
 }
 
-#[derive(Debug, Clone)]
+/// The colours of the app's window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    /// Light or dark, as the computer is set.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Service {
     pub name: String,
     pub kind: Kind,
     /// Working directory (process) or the directory of the file that defined it.
     pub dir: PathBuf,
+    /// The config file sets `dir`.
+    pub has_dir: bool,
     pub cmd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub port: Option<u16>,
@@ -109,6 +123,15 @@ impl Service {
     pub fn ready_timeout(&self) -> Duration {
         Duration::from_secs(self.ready.timeout.unwrap_or(DEFAULT_READY_TIMEOUT))
     }
+
+    /// Whether a start of `other` does the same. The name, `needs`, `keep_alive` and `ai`
+    /// are not part of it: a change to them counts at once.
+    pub fn starts_like(&self, other: &Service) -> bool {
+        (self.kind, self.port, &self.dir, &self.cmd, &self.env) == (other.kind, other.port, &other.dir, &other.cmd, &other.env)
+            && (&self.container, &self.compose_file, &self.compose_service)
+                == (&other.container, &other.compose_file, &other.compose_service)
+            && (&self.ready, self.stop_timeout) == (&other.ready, other.stop_timeout)
+    }
 }
 
 /// 1 PiB: far above any machine, and small enough that bytes never overflow.
@@ -124,6 +147,7 @@ pub struct Settings {
     pub api_port: u16,
     /// Folders Discover scans for projects, as written (`~` allowed).
     pub discover_roots: Vec<String>,
+    pub appearance: Appearance,
 }
 
 impl Default for Settings {
@@ -133,6 +157,7 @@ impl Default for Settings {
             restore_on_launch: Restore::Ask,
             api_port: DEFAULT_API_PORT,
             discover_roots: DEFAULT_DISCOVER_ROOTS.iter().map(|r| r.to_string()).collect(),
+            appearance: Appearance::System,
         }
     }
 }
@@ -189,9 +214,9 @@ impl Config {
     }
 
     /// Load `path` as if each file in `overlay` held the given text, whether it exists
-    /// or not: checks a change to the config before it is written.
-    pub fn load_with(path: &Path, overlay: &[(PathBuf, String)]) -> Result<Config> {
-        let overlay: HashMap<PathBuf, &str> = overlay.iter().map(|(p, t)| (file_key(p), t.as_str())).collect();
+    /// or not (`None`: as if it did not): checks a change to the config before it is written.
+    pub fn load_with(path: &Path, overlay: &[(PathBuf, Option<String>)]) -> Result<Config> {
+        let overlay: HashMap<PathBuf, Option<&str>> = overlay.iter().map(|(p, t)| (file_key(p), t.as_deref())).collect();
         let mut cfg = Config::empty(path);
         let mut seen = HashSet::new();
         load_file(path, true, &mut cfg, &mut seen, &overlay)?;
@@ -395,11 +420,12 @@ fn load_file(
     is_main: bool,
     cfg: &mut Config,
     seen: &mut HashSet<PathBuf>,
-    overlay: &HashMap<PathBuf, &str>,
+    overlay: &HashMap<PathBuf, Option<&str>>,
 ) -> Result<()> {
     let key = file_key(path);
     let text = match overlay.get(&key) {
-        Some(text) => text.to_string(),
+        Some(Some(text)) => text.to_string(),
+        Some(None) => bail!("cannot open config {}", path.display()),
         None => {
             let canon = path.canonicalize().with_context(|| format!("cannot open config {}", path.display()))?;
             std::fs::read_to_string(&canon).with_context(|| format!("cannot read {}", canon.display()))?
@@ -430,6 +456,7 @@ fn merge(raw: RawFile, base: &Path, source: &Path, is_main: bool, cfg: &mut Conf
         if let Some(roots) = s.discover_roots {
             cfg.settings.discover_roots = roots;
         }
+        cfg.settings.appearance = s.appearance.unwrap_or_default();
     }
     for (name, rs) in raw.services {
         if let Some(prev) = cfg.services.get(&name) {
@@ -441,6 +468,7 @@ fn merge(raw: RawFile, base: &Path, source: &Path, is_main: bool, cfg: &mut Conf
             kind: rs.kind,
             compose_file: rs.file.as_deref().map(|f| resolve_path(&dir, f)),
             dir,
+            has_dir: rs.dir.is_some(),
             cmd: rs.cmd,
             env: rs.env,
             port: rs.port,

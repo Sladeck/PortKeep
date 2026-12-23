@@ -24,17 +24,19 @@ mod config_edit;
 mod core;
 mod detect;
 mod docker;
-mod favourites;
 mod health;
+mod listing;
 mod logs;
 mod memory;
 mod mcp;
 mod proc;
+mod service_edit;
 mod session;
 mod system;
 mod text;
 
 pub use api::Ui;
+pub use config::Appearance;
 pub use core::{Caller, Core, OpResult, Snapshot, State};
 pub use system::{Picked, System};
 
@@ -285,7 +287,7 @@ async fn discover_cmd(args: &Args) -> ExitCode {
             let dir = i.dir.as_deref().map(|d| format!("  in {d}")).unwrap_or_default();
             out!("  {}  {}{port}{dir}", i.name, i.what);
         }
-        out!("Add them with Auto-discover in the app, or copy their TOML from `portkeep discover --json`.");
+        out!("Add them with Add in the app, or copy their TOML from `portkeep discover --json`.");
     }
     for i in running.items.iter().filter(|i| i.existing.is_some()) {
         out!("  ({} runs outside PortKeep, already configured as {})", i.what, i.existing.as_deref().unwrap_or(""));
@@ -452,6 +454,7 @@ pub struct Server {
     pub port: u16,
     pub config: PathBuf,
     api: tokio::task::JoinHandle<std::io::Result<()>>,
+    ports: Arc<api::Ports>,
 }
 
 impl Server {
@@ -482,12 +485,18 @@ impl Server {
 
         let app = api::router(core.clone(), port);
         let api = tokio::spawn(async move { axum::serve(listener, app).await });
-        Ok(Server { core, port, config: config.to_path_buf(), api })
+        let ports = Arc::new(api::Ports::new(core.clone(), port));
+        Ok(Server { core, port, config: config.to_path_buf(), api, ports })
     }
 
     /// What the app's window shows and asks. `system` does its part natively.
     pub fn ui(&self, system: Arc<dyn System>) -> Ui {
-        Ui::new(self.core.clone(), system)
+        Ui::new(self.core.clone(), system, self.ports.clone())
+    }
+
+    /// A file in PortKeep's state folder for this config, to keep `kind` in.
+    pub fn state_file(&self, kind: &str) -> Option<PathBuf> {
+        session::state_path(&self.config, kind, "json")
     }
 
     /// Stop serving and stop every process the core started; Docker containers
@@ -501,6 +510,7 @@ impl Server {
         while !self.api.is_finished() {
             tokio::task::yield_now().await;
         }
+        self.ports.close_all().await;
         self.core.shutdown().await;
     }
 }

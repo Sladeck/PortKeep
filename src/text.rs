@@ -114,7 +114,12 @@ mod tests {
             pid: None,
             uptime_secs: None,
             error: error.map(String::from),
+            cause: None,
             note: None,
+            quiet: false,
+            held_by: None,
+            changed: false,
+            freed: false,
             needs: vec![],
             groups: vec![],
             keep_alive: false,
@@ -128,16 +133,13 @@ mod tests {
         let mut groups = BTreeMap::new();
         groups.insert("shop".to_string(), vec!["shop-api".to_string(), "shop-web".to_string()]);
         Snapshot {
-            config_path: String::new(),
             services: vec![
                 svc("db", State::Stopped, None, false, None),
                 svc("shop-api", State::Running, Some(8000), true, None),
                 svc("shop-web", State::Failed, Some(3000), false, Some("exited with code 1")),
             ],
             groups,
-            restore: Default::default(),
-            memory: Default::default(),
-            favourites: vec![],
+            ..Default::default()
         }
     }
 
@@ -190,6 +192,7 @@ mod tests {
             line: "failed api: exited with code 1 during startup".into(),
             log_tail: vec!["── start: npm run dev (pid 1) ──".into(), "Error: no DB".into(), "── exited with code 1 ──".into()],
             budget: false,
+            kept_for: vec![],
         };
         assert_eq!(ops(&[r.clone()], 300), "failed api: exited with code 1 during startup\n  Error: no DB");
         assert_eq!(ops(&[r], 5), "failed api: exited with code 1 during startup\n  Error …");

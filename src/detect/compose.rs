@@ -95,6 +95,22 @@ const BACKING: &[&str] = &[
     "milvus",
 ];
 
+/// The names of the services that the Compose file `path` defines, or `None` when it
+/// includes other files, which may define more. The error reads after the file's name.
+pub(crate) fn services_in(path: &std::path::Path) -> Result<Option<Vec<String>>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read it ({e})"))?;
+    let docs = match small_enough(&text).then(|| YamlLoader::load_from_str(&text)) {
+        Some(Ok(docs)) => docs,
+        _ => return Err("cannot read it as YAML".into()),
+    };
+    let root = docs.first().unwrap_or(&Yaml::BadValue);
+    if !root["include"].is_badvalue() {
+        return Ok(None);
+    }
+    let services = root["services"].as_hash().ok_or("it has no `services`")?;
+    Ok(Some(services.keys().filter_map(|k| k.as_str().map(String::from)).collect()))
+}
+
 pub fn detect(d: &Dir, scan: &mut Scan) {
     let Some(file) = FILES.iter().find(|f| d.has(f)) else { return };
     let shown = d.show(file);

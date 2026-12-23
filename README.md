@@ -9,8 +9,9 @@ port it listens on is for the CLI and AI agents.
 Done: core and UI (milestone 1), CLI and MCP server for AI agents (milestone 2),
 session restore (milestone 3), memory budget (milestone 4), desktop app (milestone 5),
 adding the services of your projects and the dev servers already running, and groups,
-favourites, batch start and stop and service editing (milestone 6), and updates from
-within the app.
+favourites, batch start and stop and service editing (milestone 6), updates from within
+the app, and a window that shows the list and what you open from it side by side, with
+everything edited in place.
 
 ## Run
 
@@ -41,6 +42,11 @@ to let your terminal control Finder. With `CI=true` it skips the layout instead.
 
 - Options: `--config PATH` and `--port N`. Opened without them, it uses the default
   config and its port.
+- The window has two sizes: full, with the list and what is open side by side, and
+  compact, which shows one of them at a time. The button at the end of the search field's
+  line switches; the app opens in the size you left it in. A window made narrow by hand
+  works like the compact one.
+- Light or dark follows the system, unless you choose one in Settings.
 - Closing the window keeps PortKeep running in the tray. The tray menu shows how
   many services are running, and has Open PortKeep, Start group, Stop all,
   Launch at login and Quit PortKeep. On macOS the Dock icon also reopens the window.
@@ -49,13 +55,13 @@ to let your terminal control Finder. With `CI=true` it skips the layout instead.
   SIGHUP do the same, and a second signal exits at once.
 - Links to services open in your browser; the window shows only PortKeep's UI, which the
   app answers itself: no browser can open it.
-- Select folders opens the system's own folder dialog. Settings is in the window and,
+- **Choose a folder** opens the system's own folder dialog. Settings is in the window and,
   on macOS, in the app menu (Cmd+,).
-- Launch at login is off by default. Turned on, it adds a LaunchAgent
-  (`~/Library/LaunchAgents/PortKeep.plist`) that starts the app in the tray,
-  without its window, from where the app is and with the config file in use at
-  that moment (and `--port`, if one was given). After moving the app or to use
-  another config, turn it off and on again.
+- Launch at login is off by default. Turned on, in the tray menu or in Settings, it adds a
+  LaunchAgent (`~/Library/LaunchAgents/PortKeep.plist`) that starts the app in the tray,
+  without its window, from where the app is and with the config file in use at that moment
+  (and `--port`, if one was given). After moving the app or to use another config, turn it
+  off and on again.
 - One app at a time: launching it again brings the running app's window forward
   (at login it stays in the tray), and that launch's config and port are not
   used. The app and `portkeep serve` cannot share a config or a port; whichever
@@ -77,16 +83,20 @@ The app is its own crate in a Cargo workspace (`desktop/`), not a feature of
 `portkeep serve` runs the core without the app, for the CLI and AI agents: it has no
 window and no UI.
 
+The window's fonts, Familjen Grotesk and JetBrains Mono, are in `ui/fonts/` with their
+licence, the SIL Open Font License; the app carries both files.
+
 ## Updates
 
 The app looks for a newer release shortly after launch and every six hours. When there is
-one, a banner says so, with **Update and restart** and **Later** (hidden until the next
-launch, or the next release). **Settings**, then **Check for updates**, looks at once and
-shows the version you have.
+one, a banner above the list says so, with **Update** and **Later** (hidden until the next
+launch, or the next release). **Settings** shows the version you have, and **Check for
+updates** there looks at once.
 
-- An update is downloaded and its signature checked while your services keep running. Then
-  the app is replaced, stops the processes it started, and opens again. `restore_on_launch`
-  decides whether they start again (see [Session restore](#session-restore)).
+- An update is downloaded and its signature checked while your services keep running, and
+  the banner shows how far it is. Then the app is replaced, stops the processes it
+  started, and opens again. `restore_on_launch` decides whether they start again (see
+  [Session restore](#session-restore)).
 - If anything fails, the version you have stays, and the banner says why.
 - A check is one request to GitHub for `latest.json` of the latest release. It sends
   nothing about you or your services.
@@ -131,7 +141,7 @@ Talks to the running core; same plain-text output as the MCP tools.
 ```bash
 portkeep status [NAME]                 # one line per service: shop-api running :8000 42 MB
 portkeep start shop                    # service or group; waits until ready
-portkeep stop shop-web
+portkeep stop shop                     # a group; keeps what another running group uses
 portkeep restart shop-api
 portkeep logs shop-api -n 50 --grep error
 portkeep restore                       # start what was running before the last quit or crash
@@ -157,8 +167,8 @@ claude mcp add portkeep -- /path/to/portkeep mcp
 - Replies are plain text; `start` blocks until ready, so agents never poll.
 - `logs` returns 20 lines by default (at most 200, lines cut at 300 characters).
 - Only configured services can be controlled; there is no exec tool. Agents
-  cannot add, edit or group services, star them, or start or stop several at
-  once: the MCP server has no way to ask for that (see [API](#api)).
+  cannot add, change, remove or group services, change settings, or start or stop
+  several at once: the MCP server has no way to ask for that (see [API](#api)).
 - Services with `ai = false` are invisible to agents. Starting a visible service
   still starts the hidden services it needs, without naming them. This keeps a
   service out of an agent's way; it is not a security boundary (an agent with a
@@ -199,7 +209,8 @@ shop = ["shop-db", "shop-api"]
 api_port = 7717
 restore_on_launch = "ask"       # always | ask (default) | never
 memory_budget_mb = 4096         # optional; see Memory budget
-discover_roots = ["~/code"]     # where Auto-discover looks for projects; see Add services
+discover_roots = ["~/code"]     # where Add looks for projects; see Add services
+appearance = "system"           # colours of the app: system (default) | light | dark
 ```
 
 Readiness (`ready`): `port`, `http` (any status below 500) and `log` (regex) can be combined; all
@@ -207,12 +218,19 @@ must pass. Without `ready`, a service is ready when its `port` answers, or after
 second alive if it has no port. Default timeout 60 s. A service that fails to get
 ready is stopped and reported with its last 10 log lines.
 
-Unknown keys are rejected, so typos fail loudly.
+Unknown keys are rejected, so typos fail loudly. The names of services and groups have
+letters, digits, `-`, `_` and `.`, and start with a letter or digit.
 
-The app does not show this file. **Settings**, then **Config**, opens the folder it
-is in with the file selected (and makes the file, with an example in comments, if there
-is none yet); **Reload config** there loads what you changed. Every service PortKeep adds
-has a comment above it with its folder and what runs there:
+Everything here but `include` and `type` can be changed in the app (see
+[In the app](#in-the-app)), which writes it to this file and keeps your comments and
+layout. To edit the file yourself, go to **Settings**: **Show file** opens the folder it is
+in with the file selected (and makes the file, with an example in comments, if there is
+none yet), and **Reload** loads what you changed. A new `api_port` set in the app is open at
+once, and the old one closes when PortKeep quits; one set in the file counts from the next
+launch.
+
+Every service that PortKeep finds for you has a comment above it with its folder and what
+runs there:
 
 ```toml
 # shop/web: Vite, from web/package.json scripts.dev
@@ -222,18 +240,20 @@ dir = "~/code/shop/web"
 
 ## Add services
 
-The app has two buttons, in the empty window and above the list:
+There are three ways. An empty window starts with them; later they are behind **Add**:
 
-- **Select folders** opens the system's folder dialog, where you can select several
-  folders at once, and finds the services in them.
-- **Auto-discover** looks in the folders where you keep code, and at the dev servers and
-  containers running now outside PortKeep.
+- **Find services** looks in the folders where you keep code, and at the dev servers and
+  containers running now outside PortKeep. **Add** does this at once.
+- **Choose a folder** opens the system's folder dialog, where you can select several
+  folders at once, and looks only in those.
+- **Write one yourself** opens an empty form: a name and a command are enough.
 
-Both show one list, with a checkbox per service, what it is, its port, folder and
-command, and the guesses to check. Those found in folders you selected start ticked, the
-others do not. Looking only reads: it runs no project code, and nothing is saved until
-you select **Add**. Everything ticked is then added to your config in one change, or
-nothing is, and PortKeep reloads.
+What is found is one list by project, with a checkbox per service, what it is, its command
+and port, what to do before you start it and the guesses to check. Those found in folders
+you chose start ticked, the others do not. Looking only reads: it runs no project code, and
+nothing is saved until you select **Add services**. Everything ticked is then added to your
+config in one change, or nothing is, and PortKeep reloads. **Undo**, at the bottom of the
+list for a few seconds, takes it back.
 
 From a terminal, one project at a time:
 
@@ -287,15 +307,18 @@ What it fills in:
 - **Names**: the project folder's name for a single service, else `shop-api`,
   `shop-web` after the subfolder or the kind of server; never a name already in the
   config, as a service or a group. Two services or more from one project also get
-  a `shop` group, if that name is free; a later save adds its services to that
-  group when the group is in the file saved to. In the app's list, projects whose
-  folders have the same name take their parent folder's too: `acme-web`, `beta-web`.
+  a `shop` group, if that name is free (in the app, unless you untick **Make it a
+  group**); a later save adds its services to that group when the group is in the file
+  saved to. In the app's list, projects whose folders have the same name take their
+  parent folder's too: `acme-web`, `beta-web`.
 
 Each guess carries a `# check:` comment that says where it came from or what it
-assumed. A service already in the config (same folder and the same command or port, or
-same Compose file and service) is shown as such and not added again. When a Compose service
-builds a folder whose dev server was found too, both are proposed and the Docker
-one is left unticked: keep one.
+assumed. So does what has to be done before the first start, such as making a `.env` from
+`.env.example`, setting `RAILS_MASTER_KEY` or building what serves a production build: the
+app shows these in amber. A service already in the config (same folder and the same command
+or port, or same Compose file and service) is not added again: `portkeep detect` shows it as
+configured, and the app leaves it out. When a Compose service builds a folder whose dev
+server was found too, both are proposed and the Docker one is left unticked: keep one.
 
 ### Saving
 
@@ -327,15 +350,15 @@ one is left unticked: keep one.
 
 ### Where it looks
 
-Folders you select are looked at as they are: a folder that is a project, or a git
+Folders you choose are looked at as they are: a folder that is a project, or a git
 repository, counts as one; in any other, PortKeep looks for projects inside, two levels
 down. A folder with nothing to add is listed as such, with the reason where it is known.
 
-Auto-discover, for projects:
+Otherwise, for projects:
 
-- It looks in `[settings] discover_roots`, by default `~/code`, `~/dev`,
-  `~/Projects`, `~/src`, `~/Documents` and `~/Developer`, those that exist. A
-  relative root is relative to the config file's folder.
+- It looks in `[settings] discover_roots` (**Project folders** in Settings), by default
+  `~/code`, `~/dev`, `~/Projects`, `~/src`, `~/Documents` and `~/Developer`, those that
+  exist. A relative root is relative to the config file's folder.
 - At most two levels down: a root that is a project counts as one, else its
   subfolders that are projects, else theirs. A project is a folder with a
   `package.json`, a Compose file, `manage.py`, `pyproject.toml`, `requirements.txt`,
@@ -344,7 +367,7 @@ Auto-discover, for projects:
   entered.
 - Bounded: the walk stops after 20,000 entries or 3 seconds and says so; at most
   100 projects are read, within 5 seconds, and the rest are listed as not looked
-  at (select their folders).
+  at (choose their folders).
 
 And for what runs outside PortKeep:
 
@@ -372,7 +395,7 @@ And for what runs outside PortKeep:
   service in the same folder on the same port) are not offered again.
 - Adding does not take them over: they keep running outside PortKeep until you stop
   them; then start them from PortKeep.
-- What you tick must still be there, unchanged, when you select Add: otherwise nothing is
+- What you tick must still be there, unchanged, when you add it: otherwise nothing is
   added and you are asked to look again.
 - Without `lsof` (macOS and most Linux distributions have it), only containers are
   listed, with a note.
@@ -383,55 +406,77 @@ the app (their TOML is in `portkeep discover --json`).
 
 ## In the app
 
-Besides Start, Stop, Restart and Logs on each service:
+The list is on the left, and what you open from it on the right.
 
-- **Groups**: New group, or Edit on a group's card, sets its name and members;
-  Delete group removes the group, not its services. A new group goes into your
-  main config; a changed or renamed one stays in the file that defines it, which
-  may be an included one. No other file is touched, comments and layout are kept,
-  and PortKeep reloads at once. Each service shows the groups it is in. Starting a
-  group starts its members and what they need; each service keeps its own Start
-  and Stop.
-- **Favourites**: the star on a row. Favourites sort to the top, and Favourites
-  only shows just them. They are kept in PortKeep's state folder
-  (`favourites-<hash>.json`, beside the session file), not in your config: a star
-  is how you like to see the list on this machine, so starring never rewrites a
-  config file you may share or keep in git.
-- **Several at once**: tick rows (the box in the header ticks every row shown),
-  then Start selected or Stop selected. One request starts them in dependency
-  order, with what they need; a failure skips only what needs the failed service,
-  and each result shows as for a single start.
-- **Start all** starts every service in dependency order; **Stop all** stops
-  everything running, like Stop all in the tray. Both ask first when
-  more than three services would be affected. The CLI has `portkeep start --all`
-  and `portkeep stop --all`.
-- With a memory budget, Start selected and Start all count as one start, like a
+- **The list** has each service under its group. One in several groups is listed under one
+  of them (the first by name, or the one you choose under **Listed under**), and the others
+  show it after "also uses". **By status** sorts them into failed, running and stopped
+  instead. The search finds services by name, group or port. What needs you is said on the
+  row: failed, port in use, not answering, restart to apply, stopped to free memory.
+- **A service** shows its state, its settings and its log. One that failed says why, in the
+  words of its last error if there are any, else with how it ended; **Try again** starts it.
+  A stopped one whose port is taken says which program has it. The log follows what is
+  new until you scroll up, and has a filter.
+- **Changing it**: command, folder, port, environment, what it needs, its groups and
+  whether it is kept running are in view; when it counts as ready, its time limits and
+  whether AI agents see it are under **More settings**. Docker and Compose services have
+  their container, or their Compose file and service. A change is saved as you make it, in
+  the file that defines the service: what you type shortly after you stop, or when you leave
+  the field or press Enter, and a field that you empty once you leave it. Escape takes back
+  what you typed in a field. Only what you change is written, so an edit made to the file
+  meanwhile is kept, and so are its comments and layout. A setting that you clear is taken
+  out; if you wrote a comment about it, its line stays as a comment that begins with
+  `# was:`, and is used again when you set it. A comment on one entry of a list goes with
+  that entry, and a `# check:` note on a value goes with the guess. When the port
+  changes, a `ready` check on the old port follows it. The config is checked first: what
+  cannot work is not saved, and a bar says why. A running service keeps running: the bar
+  offers **Restart** to use the change, and **Undo** to take it back.
+- **Name**: select it to rename a service or a group. A service gets its new name in every
+  group and `needs` too, and one that runs keeps running.
+- **Removing** a service (the bin) stops it if it runs and takes it out of the config, its
+  groups and the `needs` of others. Its files, or its container, stay. Deleting a group
+  keeps its services. Neither asks first: **Undo** puts it back as it was, for a few seconds.
+- **Groups**: **New group** is at the end of the list, and in the page of several selected
+  services. A group's page says what starting it runs, what stopping it ends and what that
+  keeps, and has a checkbox per service. A new group goes into your main config; a changed
+  one stays in the file that defines it, which may be an included one. One left without
+  services is deleted.
+- **Pinned**: the star on a service lists it at the top. Stars, and what you choose under
+  **Listed under**, are kept in PortKeep's state folder (`favourites-<hash>.json` and
+  `listed-<hash>.json`, beside the session file), not in your config: they are how you like
+  to see the list on this machine, so they never rewrite a config file you may share or keep
+  in git.
+- **Several at once**: point at a row and its dot becomes a checkbox. With some ticked,
+  start or stop them, or make a group of them. One request starts them in dependency order,
+  with what they need; a failure skips only what needs the failed service.
+- **Start all** starts every service in dependency order; **Stop all** stops everything
+  running, like Stop all in the tray. Both ask first when more than three services would be
+  affected. While you search, they are for what is found.
+- With a memory budget, several services started together count as one start, like a
   restore: they may stop services outside the batch to make room, never one they
   start, and when the batch cannot fit they say so once and start it anyway (the
   next samples then stop the least recently used, as usual).
-- **Edit** on a row changes a process service's command, folder, port and
-  environment, in the file that defines it, keeping its comments and layout. Only
-  the fields you change are sent and rewritten, so an edit made to the file while
-  the form is open is kept, and a `# check:` note on one goes with the guess. When the port changes, a `ready` check on the old port follows it. The
-  config is checked before anything is written; an error shows in the form. A
-  running service keeps running: the change applies at its next start, and the
-  form offers Restart now. Docker and Compose services are shown read-only: edit
-  their file.
+- **By keyboard**: Cmd+F (Ctrl+F) goes to the search, where Enter opens the first service
+  found. The arrow keys move through the list, Enter opens a row, and Enter again goes into
+  it. Escape goes one step back.
 
 ## Behaviour
 
 - Starting a service or group starts its `needs` first, each waiting until ready.
-- Stopping a group goes in reverse order. Stopping one service stops only that one
-  and says which running services still need it.
+- Stopping a group goes in reverse order, and keeps the members that another group with
+  something else running uses: `kept shop-db: blog uses it`. Stopping one service stops
+  only that one and says which running services still need it.
 - Processes run in their own process group; stop sends SIGTERM to the whole tree,
   then SIGKILL after `stop_timeout`. Children that left the group (setsid, detached
   spawns) are found through the parent and stopped too. Leftover group members of a
   crashed process are cleaned up.
-- A stop sent while a service is still starting cancels the start.
+- A stop sent while a service is still starting, or waits for what it needs, cancels its
+  start, and that of what waits for it. A restart does not: what waits goes on after it.
 - For Docker and Compose services, a port counts as answering only when a server
   behind Docker's port proxy holds the connection open, and an image HEALTHCHECK
   must report healthy before the service is ready.
-- Starting a process whose port is already taken fails at once.
+- Starting a process whose port is already taken fails at once and says which service or
+  program has it.
 - Quitting PortKeep (Ctrl-C, SIGTERM, closing its terminal, or Quit in the desktop
   app) stops every process it started; a second Ctrl-C quits at once. Docker containers are left running and are
   picked up again on the next launch.
@@ -440,11 +485,11 @@ Besides Start, Stop, Restart and Logs on each service:
 ## Session restore
 
 After a quit, reboot or crash, PortKeep can bring back the services that were
-running. `restore_on_launch` decides how:
+running. `restore_on_launch` (**Last session** in Settings) decides how:
 
 - `always`: start them at launch, in dependency order, in the background (the app
   and API are up at once).
-- `ask`: the app shows a banner with Restore and Dismiss; `portkeep status` adds a
+- `ask`: the app shows a banner with **Restore** and **Dismiss**; `portkeep status` adds a
   line, and `portkeep restore` accepts it.
 - `never`: nothing is restored and the saved set is forgotten.
 
@@ -454,8 +499,8 @@ What is saved is what you asked for, not what was observed:
 
 - A start, restart or restore marks the service and everything it needs as wanted,
   whoever asked (app, CLI, MCP). A start that fails still counts.
-- A stop marks it (or the group's members) as no longer wanted; so does Clear on a
-  failed service. A service that crashes or exits on its own stays wanted.
+- A stop marks it (or the members of a group that it stopped) as no longer wanted; so does
+  a stop of a failed service. A service that crashes or exits on its own stays wanted.
 - Quitting PortKeep stops the processes but keeps the set: that is what gets restored.
 - A container stopped outside PortKeep (`docker stop`) stays wanted.
 
@@ -484,10 +529,10 @@ Details:
 
 ## Memory budget
 
-With `[settings] memory_budget_mb`, PortKeep keeps the dev servers it runs within
-that much memory: when they use more, it stops the least recently used ones until
-the total fits. Without the setting, memory is still measured and shown, and
-nothing is ever stopped for it. MB here means MiB (1 MB = 1024 × 1024 bytes).
+With `[settings] memory_budget_mb` (**Memory limit** in Settings, in GB), PortKeep keeps the
+dev servers it runs within that much memory: when they use more, it stops the least
+recently used ones until the total fits. Without the setting, memory is still measured and
+shown, and nothing is ever stopped for it. MB here means MiB (1 MB = 1024 × 1024 bytes).
 
 ### Measuring
 
@@ -505,10 +550,9 @@ nothing is ever stopped for it. MB here means MiB (1 MB = 1024 × 1024 bytes).
 - Only services PortKeep sees as running, starting or stopping count; containers
   of yours outside the config never do.
 
-Shown in the app (a Memory column, the total against the budget above the
-table, and a hover with when each was last used), in `/api/status`
-(`memory_bytes` and `last_used_secs` per service; `memory: { budget_mb,
-used_bytes, over, events }`), and in `portkeep status` and the MCP `status` tool
+Shown in the app (the total against the limit below the list, and each running
+service's on its page), in `/api/status` (`memory_bytes` and `last_used_secs` per service,
+and `memory`), and in `portkeep status` and the MCP `status` tool
 as a short `42 MB` on each running service plus, with a budget, one last line:
 `memory: 420 MB of 512 MB budget`.
 
@@ -568,18 +612,19 @@ memory total and the "can't be met" figures an agent sees include hidden service
 
 ### What it says
 
-Every budget stop is one line, written to PortKeep's output (`memory budget: …`),
-added to a stopped process's own log, and shown by the app as a toast (amber,
-also for stops no click caused):
+Every budget stop is one line, written to PortKeep's output (`memory budget: …`) and
+added to a stopped process's own log:
 
 ```text
-stopped demo-api to make room (24 MB, last used 5m ago)            # in the start reply
-stopped demo-api to make room for demo-web (24 MB, last used 5m ago)   # log and toast
+stopped demo-api to make room (24 MB, last used 5m ago)                # in the start reply
+stopped demo-api to make room for demo-web (24 MB, last used 5m ago)   # in the output
 stopped demo-static: over the memory budget (12 MB, last used 2h ago)  # after a sample
 ```
 
 The reply to a start, restart or restore lists those lines before its own, so CLI
-and MCP callers see what was stopped (the app leaves them to the toast).
+and MCP callers see what was stopped. The app says it below the list, whoever or whatever
+caused the stop ("Stopped demo-api to free 24 MB"), until you select **OK**, and marks the
+service as stopped to free memory until it starts again.
 
 ### When it cannot be met
 
@@ -589,12 +634,14 @@ anyway only costs you work. PortKeep says so plainly instead:
 
 - a start still starts, and its reply carries one line:
   `512 MB budget can't be met: about 700 MB expected, 600 MB of it can't be stopped; nothing was stopped`;
-- a sample logs and toasts it once, when it becomes true, not every 10 seconds:
+- a sample logs it once, when it becomes true, not every 10 seconds:
   `over the 512 MB budget: 700 MB in use, 600 MB of it can't be stopped; nothing was stopped`;
-- while it lasts, the app shows it as a banner and `portkeep status` shows it as
+- while it lasts, the app says how much over the limit it is below the list, with a button
+  to stop the largest service that nothing running needs, and `portkeep status` shows it as
   its memory line. It clears when a sample finds the total within budget.
 
-Raise the budget, or take `keep_alive` off something, to resolve it.
+Raise the budget (**Change limit**), stop something, or take `keep_alive` off something, to
+resolve it.
 
 ### Session restore
 
@@ -613,7 +660,7 @@ POST needs an `X-PortKeep: 1` header.
 |---|---|---|
 | GET | `/api/status` | all services and groups |
 | POST | `/api/start/{name}` | service or group; blocks until ready |
-| POST | `/api/stop/{name}` | |
+| POST | `/api/stop/{name}` | service or group; a group keeps what another running one uses |
 | POST | `/api/restart/{name}` | |
 | GET | `/api/logs/{name}?lines=200&grep=error` | grep is a case-insensitive regex |
 | POST | `/api/reload` | re-read config |
@@ -621,13 +668,18 @@ POST needs an `X-PortKeep: 1` header.
 | POST | `/api/start-all` | every service; blocks until done |
 | POST | `/api/stop-all` | everything running |
 
-The rest of what the app does (adding, editing and grouping services, favourites, several
-at once, updates) is not in this API: the window asks the app for it directly, inside the
-process, so no other program or web page can.
+The rest of what the app does (adding, changing, removing and grouping services, settings,
+several at once, updates) is not in this API: the window asks the app for it directly,
+inside the process, so no other program or web page can.
 
 `/api/status` also returns `restore: { offer, restoring }`, `memory: { budget_mb,
-used_bytes, over, events }` and `favourites`. Start, stop, restart and restore
-results carry `budget: true` on memory budget lines.
+used_bytes, over, freed, freed_bytes, events }`, `favourites`, and on each service, among
+others, `error` and `cause` (why it failed: how it ended, and the last error in its output),
+`held_by` (who has the port of one that does not run), `quiet` (it runs, but its port has
+stopped answering), `changed` (its settings have changed since it last started, so the next
+start uses others) and `freed` (it was stopped to free memory). Start, stop, restart and
+restore results carry `budget: true` on memory budget lines, and `kept_for` on a service that
+its group's stop kept.
 
 Requests from the MCP server (they carry an `X-PortKeep-Agent` header) get 403
 from `restore`, `start-all` and `stop-all`: agents keep their five tools.
@@ -644,12 +696,13 @@ from `restore`, `start-all` and `stop-all`: agents keep their five tools.
   On Windows they are not tracked yet.
 - A detached grandchild whose parent already exited cannot be traced back and survives.
 - Uptime of a container started outside PortKeep counts from when PortKeep first saw it.
-- Auto-discover finds listening servers through `lsof`, so not on Windows yet, and not
+- **Add** finds listening servers through `lsof`, so not on Windows yet, and not
   one on a port below 1024 or from 49152 up. A server added with the command it was
   started with (when detection finds nothing on its port) may name its
   interpreter by full path; it is marked as a guess.
-- Edit covers a process service's command, folder, port and environment; other
-  keys (`needs`, `ready`, Docker and Compose fields) are edited in the file.
+- The app shows one `ready` check, and writes one: a service with several (say `http` and
+  `log`) keeps them until you change **Ready when** there. `include`, and turning a process
+  into a Docker or Compose service, are for the file.
 - Memory: what a service used when it last ran is kept in memory only, so after a
   relaunch the first start of each service cannot make room for it in advance (the
   next sample does). Process memory is not measured on Windows yet. A request that

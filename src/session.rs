@@ -255,10 +255,24 @@ impl Session {
     }
 
     /// The process group led by `pid` is gone.
-    pub fn gone(&self, name: &str, pid: u32) {
+    pub fn gone(&self, pid: u32) {
+        self.update(|d| d.processes.retain(|_, p| p.pid != pid));
+    }
+
+    /// Service `old` is called `new` now.
+    pub fn rename(&self, old: &str, new: &str) {
+        let mut offer = self.offer.lock().unwrap();
+        // One that was removed may have had the new name.
+        offer.retain(|n| n != new);
+        offer.iter_mut().filter(|n| *n == old).for_each(|n| *n = new.to_string());
+        drop(offer);
         self.update(|d| {
-            if d.processes.get(name).is_some_and(|p| p.pid == pid) {
-                d.processes.remove(name);
+            d.wanted.remove(new);
+            if d.wanted.remove(old) {
+                d.wanted.insert(new.to_string());
+            }
+            if let Some(p) = d.processes.remove(old) {
+                d.processes.insert(new.to_string(), p);
             }
         });
     }
@@ -375,9 +389,16 @@ mod tests {
         assert_eq!(saved.wanted.into_iter().collect::<Vec<_>>(), ["db"]);
         assert_eq!(saved.config, "/c.toml");
         s.spawned("db", 7, "t".into());
-        s.gone("db", 8); // another pid: not ours
-        assert_eq!(load(&path).unwrap().processes.len(), 1);
-        s.gone("db", 7);
+        s.gone(8); // another pid: not ours
+        s.rename("db", "store");
+        assert_eq!(load(&path).unwrap().processes["store"].pid, 7);
+        assert!(s.is_wanted("store") && !s.is_wanted("db"));
+        // A service that is removed leaves nothing to another that gets its name.
+        s.rename("idle", "store");
+        s.set_offer(vec!["old".into(), "web".into()]);
+        s.rename("web", "old");
+        assert!(!s.is_wanted("store") && s.offer() == ["old"]);
+        s.gone(7);
         assert!(load(&path).unwrap().processes.is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }

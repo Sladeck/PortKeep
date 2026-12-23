@@ -2,9 +2,13 @@
 
 use regex::{Regex, RegexBuilder};
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 
 const MAX_LINES: usize = 5000;
 const MAX_LINE_LEN: usize = 4000;
+/// How far back from its end the output of a program is searched for what ended it.
+const CAUSE_WITHIN: usize = 40;
+const MAX_CAUSE_LEN: usize = 200;
 
 #[derive(Debug, Default)]
 pub struct LogBuf {
@@ -52,6 +56,45 @@ impl LogBuf {
     pub fn any_since(&self, seq: u64, re: &Regex) -> bool {
         self.lines.iter().rev().take_while(|(s, _)| *s >= seq).any(|(_, l)| re.is_match(l))
     }
+
+    /// Why a program ended, in its own words: the error that its last output since `seq` names.
+    pub fn cause(&self, seq: u64) -> Option<String> {
+        let mut last: Vec<&str> =
+            self.lines.iter().rev().take(CAUSE_WITHIN).take_while(|(s, _)| *s >= seq).map(|(_, l)| l.as_str()).collect();
+        last.reverse();
+        // Python and Rust say it on a line of its own, after one that announces it.
+        let after = |found: fn(&str) -> bool| last.iter().rposition(|l| found(l)).map(|i| &last[i + 1..]);
+        let raised = after(|l| l.contains("Traceback (most recent call last):"))
+            .and_then(|l| l.iter().find(|l| l.starts_with(|c: char| !c.is_whitespace())));
+        let panicked = after(|l| l.contains("panicked at ") && l.ends_with(':')).and_then(|l| l.first());
+        let text = match raised.or(panicked) {
+            Some(l) => l.trim().to_string(),
+            None => last.iter().rev().find_map(|l| named_error(l))?,
+        };
+        let short: String = text.chars().take(MAX_CAUSE_LEN).collect();
+        Some(if short.len() < text.len() { format!("{short}…") } else { text }).filter(|t| !t.is_empty())
+    }
+}
+
+/// `Error: x` says "x", but `KeyError: x` says all of it. A shell's `sh: x: command not found`
+/// says "x: command not found".
+fn named_error(line: &str) -> Option<String> {
+    static ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)^\W* (?:Uncaught\ |Unhandled\ )?
+              (?: (?i:(?:fatal\ )?error|fatal|panic)(?:\[\w+\])? | (?<kind>[\w.]*(?:Error|Exception)) )
+              (?:\ \[\w+\])? :\ +(?<text>\S.*)$",
+        )
+        .unwrap()
+    });
+    static SHELL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:/\S*/)?\w*sh:(?:\d+:)? (?:(?:line )?\d+: )?(.*(?:not found|No such file or directory|Permission denied).*)$").unwrap()
+    });
+    if let Some(c) = ERROR.captures(line) {
+        let text = c["text"].trim_end();
+        return Some(c.name("kind").map_or(text.to_string(), |k| format!("{}: {text}", k.as_str())));
+    }
+    SHELL.captures(line).map(|c| c[1].to_string())
 }
 
 /// Case-insensitive regex; falls back to a literal match when `pattern` is not valid regex.
@@ -138,6 +181,35 @@ mod tests {
         assert_eq!(b.tail(2, Some(&re)), ["line 6 ERROR", "line 9 ERROR"]);
         assert!(b.any_since(9, &re));
         assert!(!b.any_since(10, &re));
+    }
+
+    #[test]
+    fn the_cause_of_a_failure_is_what_the_program_said_last() {
+        let cause = |text: &str| {
+            let mut b = LogBuf::default();
+            b.push("Error: from the run before");
+            text.lines().for_each(|l| b.push(l));
+            b.cause(1)
+        };
+        let is = |text: &str, want: &str| assert_eq!(cause(text).as_deref(), Some(want), "{text}");
+        is("redis ready\nError: DATABASE_URL is not set\n    at main (worker.js:31:3)\n\nNode.js v22", "DATABASE_URL is not set");
+        is("Uncaught Error: no\n", "no");
+        is("app.js:3\n  x()\nTypeError: x is not a function\n    at a", "TypeError: x is not a function");
+        is("Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'x'", "Cannot find package 'x'");
+        is("Traceback (most recent call last):\n  File \"a.py\", line 1\n    f()\nKeyError: 'PORT'\nERROR:    Exiting.", "KeyError: 'PORT'");
+        is("thread 'main' panicked at src/main.rs:3:5:\nno port\nnote: run with RUST_BACKTRACE", "no port");
+        is("error[E0425]: cannot find value `x`\nerror: could not compile `a`", "could not compile `a`");
+        is("ERROR:    [Errno 48] address already in use", "[Errno 48] address already in use");
+        is("panic: no config", "no config");
+        is("sh: vite: command not found\nnpm error code 127", "vite: command not found");
+        is("sh: line 1: vite: command not found", "vite: command not found");
+        is("sh: 1: vite: not found", "vite: not found");
+        is("zsh:1: command not found: vite", "command not found: vite");
+        is(&format!("error: {}", "é".repeat(300)), &format!("{}…", "é".repeat(200)));
+        for none in ["", "listening on :3000\n0 errors", "GET /error 200", "errors: 0", "throw new Error(\"x\")", "Error:", "Traceback (most recent call last):"] {
+            assert_eq!(cause(none), None, "{none}");
+        }
+        assert_eq!(cause(&format!("Error: long ago\n{}", "GET / 200\n".repeat(40))), None);
     }
 
     #[test]

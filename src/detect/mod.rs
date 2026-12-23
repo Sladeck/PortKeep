@@ -21,6 +21,7 @@ mod tests;
 use crate::config::{Config, Kind, Service, file_key};
 use anyhow::{Context, Result, bail};
 use command::Role;
+pub(crate) use compose::services_in;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -58,6 +59,8 @@ impl Field {
 pub(crate) struct Check {
     field: Field,
     why: String,
+    /// To do before the first start, rather than a guess to confirm.
+    first: bool,
 }
 
 /// Which detector found a service.
@@ -137,7 +140,23 @@ impl Cand {
     }
 
     pub(crate) fn check(&mut self, field: Field, why: impl Into<String>) {
-        self.checks.push(Check { field, why: why.into() });
+        self.checks.push(Check { field, why: why.into(), first: false });
+    }
+
+    /// Something the user has to do before it can start.
+    pub(crate) fn first(&mut self, field: Field, what: impl Into<String>) {
+        self.checks.push(Check { field, why: what.into(), first: true });
+    }
+
+    /// An app that comes with an example of its dotenv file rarely starts without one.
+    fn check_dotenv(&mut self, root: &Path) {
+        let has = |f: &str| fs::exists(&root.join(&self.dir).join(f));
+        if self.kind != Kind::Process || [".env", ".env.local", ".env.development", ".env.development.local"].into_iter().any(has) {
+            return;
+        }
+        if let Some(example) = [".env.example", ".env.sample", ".env.template"].into_iter().find(|f| has(f)) {
+            self.first(Field::Service, format!("make a .env from {example} before you start it"));
+        }
     }
 
     /// Readiness for a server on a known port: an HTTP request when it speaks HTTP,
@@ -255,6 +274,8 @@ pub struct Found {
     pub port: Option<u16>,
     /// The guesses to confirm, one line each: `port: Vite's default port`.
     pub checks: Vec<String>,
+    /// Those of `checks` that are to be done before its first start, without the field.
+    pub first: Vec<String>,
     /// Ticked by default: false only for a second way to run a service already proposed.
     pub selected: bool,
     /// Already in the config under this name, so never added again.
@@ -306,6 +327,8 @@ pub struct Proposal {
     pub services: Vec<Found>,
     /// What was seen but not proposed, one line each.
     pub notes: Vec<String>,
+    /// The group its services can be put in; none when something else has the name.
+    pub group: Option<ProjectGroup>,
     /// Changes when anything above does: a save checks it still matches what was shown.
     pub fingerprint: String,
     /// How it was asked for ([`Ask`]): a save repeats it, to get the same names. Of the
@@ -328,6 +351,14 @@ pub struct Proposal {
     /// The members of the group named `base`, when the target file defines it.
     #[serde(skip)]
     group_here: Option<Vec<String>>,
+}
+
+/// The group of a project, named after its folder.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectGroup {
+    pub name: String,
+    /// The config has a group of that name, which would get the services added.
+    pub exists: bool,
 }
 
 /// How saving groups a project's services.
@@ -502,6 +533,7 @@ pub fn detect_as(path: &Path, cfg: &Config, ask: &Ask) -> Result<Proposal> {
     let group_here = cfg.groups.get(&base).filter(|_| cfg.group_sources.get(&base) == Some(&target_key)).cloned();
     let configured = taken.clone();
     let mut cands = scan.cands;
+    cands.iter_mut().for_each(|c| c.check_dotenv(&root));
     let pairs = alternatives(&mut cands);
     let existing = configured_as(&root, &cands, &known);
     let names = name_all(&cands, &existing, &base, &mut taken);
@@ -534,6 +566,7 @@ pub fn detect_as(path: &Path, cfg: &Config, ask: &Ask) -> Result<Proposal> {
             cmd: cand.cmd.clone(),
             port: cand.port,
             checks: cand.checks.iter().map(|c| format!("{}: {}", c.field.word(), c.why)).collect(),
+            first: cand.checks.iter().filter(|c| c.first).map(|c| c.why.clone()).collect(),
             selected: cand.selected && existing.is_none(),
             existing,
             twin: None,
@@ -543,7 +576,10 @@ pub fn detect_as(path: &Path, cfg: &Config, ask: &Ask) -> Result<Proposal> {
             cand,
         })
         .collect();
+    let exists = cfg.groups.contains_key(&base);
+    let free = exists || !(configured.contains(&base) || services.iter().any(|f| f.name == base));
     let mut p = Proposal {
+        group: free.then(|| ProjectGroup { name: base.clone(), exists }),
         root: clean(&tilde(&root)),
         file: clean(&tilde(&file_path)),
         target,
@@ -593,12 +629,13 @@ fn configured_as(root: &Path, cands: &[Cand], known: &[&Service]) -> Vec<Option<
 }
 
 /// A command without what the lockfile or virtualenv decides, so without what depends on
-/// the folder detection started from: `pnpm run dev` and `npm run dev` are the same, and so
-/// are `../.venv/bin/python -m x`, `uv run python -m x` and `python3 -m x`.
+/// the folder detection started from: `pnpm run dev`, `pnpm dev` and `npm run dev` are the
+/// same, and so are `../.venv/bin/python -m x`, `uv run python -m x` and `python3 -m x`.
 fn plain_command(cmd: &str) -> String {
     let mut words: Vec<&str> = cmd.split_whitespace().collect();
     match words[..] {
         ["npm" | "pnpm" | "yarn" | "bun", "run", ..] => words[0] = "npm",
+        ["npm", "start"] | ["pnpm" | "yarn" | "bun", _] => drop(words.splice(..1, ["npm", "run"])),
         ["uv" | "poetry" | "pdm" | "pipenv", "run", _, ..] => drop(words.drain(..2)),
         _ => {}
     }
@@ -940,10 +977,14 @@ impl Proposal {
     }
 
     /// The target file's new text: `old` (`None`: it does not exist yet) with `names`
-    /// added and the project's services grouped. Also returns notes on what was left out.
-    pub(crate) fn render_into(&self, old: Option<&str>, names: &[String]) -> Result<(String, Vec<String>)> {
+    /// added and, when `grouped`, the project's services in its group. Also returns notes
+    /// on what was left out.
+    pub(crate) fn render_into(&self, old: Option<&str>, names: &[String], grouped: bool) -> Result<(String, Vec<String>)> {
         let (block, mut notes) = self.render(names, old.is_none());
         let mut text = crate::config_edit::append(old, &block);
+        if !grouped {
+            return Ok((text, notes));
+        }
         let group = &self.base;
         match self.grouping(&self.members(names)) {
             Grouping::New(m) => {

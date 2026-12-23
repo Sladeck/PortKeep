@@ -58,6 +58,9 @@ fn rails(d: &Dir, scan: &mut Scan) {
             c.check(Field::Port, "Rails' default port");
         }
     }
+    if d.has("config/credentials.yml.enc") && !d.has("config/master.key") {
+        c.first(Field::Service, "set RAILS_MASTER_KEY before you start it");
+    }
     c.ready_for(Some(&RAILS));
     scan.cands.push(c);
 }
@@ -108,7 +111,7 @@ fn rust(d: &Dir, scan: &mut Scan) {
     c.cmd = Some("cargo run".into());
     let bins = manifest.get("bin").and_then(|b| b.as_array()).map_or(0, |a| a.len());
     if bins > 1 && manifest["package"].get("default-run").is_none() {
-        c.check(Field::Cmd, "the package has several binaries: add --bin NAME");
+        c.first(Field::Cmd, "the package has several binaries: add --bin NAME");
     }
     let text = d.read("src/main.rs").unwrap_or_default();
     let rocket = (*framework == "rocket").then(|| {

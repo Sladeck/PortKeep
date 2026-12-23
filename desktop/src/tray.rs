@@ -113,20 +113,22 @@ fn set_groups(app: &AppHandle, start: &Submenu<Wry>, groups: &[String]) -> tauri
     start.set_enabled(!groups.is_empty())
 }
 
-/// Turn Launch at login on or off, then show what actually happened.
-pub fn toggle_login(app: &AppHandle, shared: &Shared) {
+/// Turn Launch at login on or off, then show in the menu what actually happened.
+pub fn set_login(app: &AppHandle, shared: &Shared, on: bool) -> Result<(), String> {
     let launcher = app.autolaunch();
-    let r = if login_enabled(app) { launcher.disable() } else { launcher.enable() };
-    if let Err(e) = r {
-        say!("launch at login: {e}");
-    }
+    let done = match (on, login_enabled(app)) {
+        (true, false) => launcher.enable(),
+        (false, true) => launcher.disable(),
+        _ => Ok(()),
+    };
     let item = shared.tray.lock().unwrap().as_ref().map(|t| t.login.clone());
     if let Some(item) = item {
         let _ = item.set_checked(login_enabled(app));
     }
+    done.map_err(|e| e.to_string())
 }
 
-fn login_enabled(app: &AppHandle) -> bool {
+pub fn login_enabled(app: &AppHandle) -> bool {
     app.autolaunch().is_enabled().unwrap_or(false)
 }
 

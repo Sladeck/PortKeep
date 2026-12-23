@@ -103,7 +103,7 @@ pub fn detect(d: &Dir, scan: &mut Scan) {
         c.check(Field::Service, format!("the script starts several servers ({}); only the first is watched", all.join(", ")));
     }
     if tool.is_some_and(|t| t.label.contains("production")) {
-        c.check(Field::Cmd, "it serves a production build: build it first");
+        c.first(Field::Cmd, "it serves a production build: build it first");
     }
     let configs: Vec<(String, String)> =
         CONFIGS.iter().filter_map(|f| Some((d.show(f), d.read(f)?))).collect();

@@ -20,15 +20,16 @@ macro_rules! say {
 mod login_path;
 mod tray;
 mod update;
+mod window;
 
-use portkeep::{Caller, OpResult, Picked, Server, System, Ui};
+use portkeep::{Appearance, Caller, OpResult, Picked, Server, System, Ui};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::http::{Request, Response, StatusCode};
 use tauri::webview::NewWindowResponse;
-use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, LogicalSize, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
 const WINDOW: &str = "main";
@@ -118,6 +119,9 @@ pub struct Shared {
     /// What answers the window, once the core has started.
     ui: OnceLock<Ui>,
     updates: update::Updates,
+    sizes: window::Sizes,
+    /// What the window's theme is set to.
+    appearance: Mutex<Appearance>,
     /// A quit has begun: later ones are ignored and the tray stops updating.
     pub quitting: AtomicBool,
     /// Services are stopped: the app may exit now.
@@ -149,6 +153,8 @@ fn run_app(config: &Path, port: Option<u16>, hidden: bool) -> ExitCode {
         server: OnceLock::new(),
         ui: OnceLock::new(),
         updates: update::Updates::new(updates),
+        sizes: window::Sizes::new(),
+        appearance: Mutex::default(),
         quitting: AtomicBool::new(false),
         done: AtomicBool::new(false),
         reopen: AtomicBool::new(false),
@@ -167,7 +173,7 @@ fn run_app(config: &Path, port: Option<u16>, hidden: bool) -> ExitCode {
                 }
             }
         }))
-        // Off until the user turns it on from the tray.
+        // Off until the user turns it on, in the tray's menu or in Settings.
         .plugin(tauri_plugin_autostart::Builder::new().args(login_args(config, port)).build())
         .plugin(tauri_plugin_dialog::init())
         .register_asynchronous_uri_scheme_protocol(SCHEME, {
@@ -247,8 +253,10 @@ fn start(app: &AppHandle, shared: &Arc<Shared>, config: &Path, port: Option<u16>
     };
     let core = server.core.clone();
     let _ = shared.ui.set(server.ui(Arc::new(Native { app: app.clone() })));
+    let (size, appearance) = (shared.sizes.first(server.state_file("compact")), core.config().settings.appearance);
+    *shared.appearance.lock().unwrap() = appearance;
     let _ = shared.server.set(server);
-    if let Err(e) = open_window(app, !hidden) {
+    if let Err(e) = open_window(app, size, appearance, !hidden) {
         tauri::async_runtime::block_on(shared.stop_services());
         return startup_failed(app, shared, format!("cannot open the window: {e}"));
     }
@@ -259,21 +267,33 @@ fn start(app: &AppHandle, shared: &Arc<Shared>, config: &Path, port: Option<u16>
     update::watch(app.clone(), shared.clone());
 }
 
-/// Answer a request of the window's page: the core's part, and updates, which are the app's own.
+/// Answer a request of the window's page: the core's part, and what is the app's own,
+/// which is updates, Launch at login and the size of the window.
 async fn answer(app: &AppHandle, shared: &Arc<Shared>, req: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let on = || serde_json::from_slice::<serde_json::Value>(req.body()).is_ok_and(|b| b["on"] == true);
+    let login = || serde_json::json!({ "on": tray::login_enabled(app) });
     let done = match (req.method().as_str(), req.uri().path()) {
-        ("GET", "/api/update") => Ok(()),
-        ("POST", "/api/update/check") => update::check(app, shared).await,
-        ("POST", "/api/update/install") => update::install(app, shared),
-        _ => {
-            return match shared.ui.get() {
-                Some(ui) => ui.answer(req).await,
-                None => reply(StatusCode::SERVICE_UNAVAILABLE, "PortKeep is starting".into()),
+        ("GET", "/api/update") => Ok(shared.updates.view(app)),
+        ("POST", "/api/update/check") => update::check(app, shared).await.map(|()| shared.updates.view(app)),
+        ("POST", "/api/update/install") => update::install(app, shared).map(|()| shared.updates.view(app)),
+        ("GET", "/api/login") => Ok(login()),
+        ("POST", "/api/login") => tray::set_login(app, shared, on()).map(|()| login()),
+        ("POST", "/api/compact") => window::resize(app, shared, on()).await.map(|()| serde_json::json!({ "ok": true })),
+        (_, path) => {
+            // The page asks for the settings whenever they may have changed.
+            let settings = path == "/api/settings";
+            let Some(ui) = shared.ui.get() else {
+                return reply(StatusCode::SERVICE_UNAVAILABLE, "PortKeep is starting".into());
             };
+            let res = ui.answer(req).await;
+            if settings {
+                window::follow_appearance(app, shared);
+            }
+            return res;
         }
     };
     match done {
-        Ok(()) => reply(StatusCode::OK, shared.updates.view(app)),
+        Ok(view) => reply(StatusCode::OK, view),
         Err(e) => reply(StatusCode::CONFLICT, serde_json::json!({ "error": e })),
     }
 }
@@ -299,12 +319,13 @@ fn startup_failed(app: &AppHandle, shared: &Arc<Shared>, error: String) {
     });
 }
 
-fn open_window(app: &AppHandle, visible: bool) -> Result<(), String> {
+fn open_window(app: &AppHandle, size: LogicalSize<f64>, appearance: Appearance, visible: bool) -> Result<(), String> {
     let url: Url = format!("{SCHEME}://localhost/").parse().map_err(|e| format!("{e}"))?;
     WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::CustomProtocol(url))
         .title("PortKeep")
-        .inner_size(1100.0, 720.0)
-        .min_inner_size(640.0, 400.0)
+        .inner_size(size.width, size.height)
+        .min_inner_size(window::SMALLEST.width, window::SMALLEST.height)
+        .theme(window::theme(appearance))
         .visible(visible)
         // The window shows only PortKeep's own UI; other links open in the browser.
         .on_navigation(|u| {
@@ -375,7 +396,7 @@ impl System for Native {
     }
 }
 
-/// Settings, from the app menu: a dialog of the page.
+/// Settings, from the app menu.
 #[cfg(target_os = "macos")]
 fn show_settings(app: &AppHandle, shared: &Shared) {
     show_window(app, shared);
@@ -391,7 +412,11 @@ fn on_menu(app: &AppHandle, shared: &Arc<Shared>, id: &str) {
     match id {
         tray::OPEN => show_window(app, shared),
         tray::QUIT => quit(app, shared),
-        tray::LOGIN => tray::toggle_login(app, shared),
+        tray::LOGIN => {
+            if let Err(e) = tray::set_login(app, shared, !tray::login_enabled(app)) {
+                say!("launch at login: {e}");
+            }
+        }
         #[cfg(target_os = "macos")]
         SETTINGS => show_settings(app, shared),
         tray::STOP_ALL => {

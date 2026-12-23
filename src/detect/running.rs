@@ -4,6 +4,7 @@
 
 use super::{Ask, Cand, Proposal, canon, clean, detect, detect_as, fnv1a, folder_name, key, label, quote, tilde};
 use crate::config::{Config, Kind, file_key};
+use crate::config_edit::Edited;
 use anyhow::{Result, bail};
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -160,6 +161,15 @@ async fn listeners() -> Option<Vec<Listener>> {
         l.argv = argv(l.pid);
     }
     Some(found)
+}
+
+/// The program that listens on `port`, by the name its users know. `None` when that
+/// cannot be told: it is another user's, say.
+pub async fn listener_on(port: u16) -> Option<String> {
+    let text = report("lsof", &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpcn"]).await?;
+    let l = parse_lsof_listen(&text).into_iter().next()?;
+    let comm = l.comm.replace("\\x20", " ");
+    Some(if comm.starts_with("com.docker") { "Docker".into() } else { comm })
 }
 
 /// The arguments of process `pid`, as it was started.
@@ -571,7 +581,7 @@ fn propose_in(seen: &Seen, cfg: &Config, managed: &HashSet<u32>, listed: &mut [P
         let (spec, want, app) = match known {
             Some((name, c)) => {
                 let dir = Some(if c.dir.is_empty() { dir.clone() } else { dir.join(&c.dir) });
-                checks.extend(c.checks.iter().filter(|k| matches!(k.field, super::Field::Cmd | super::Field::Env)).map(|k| k.why.clone()));
+                checks.extend(c.checks.iter().filter(|k| !k.first && matches!(k.field, super::Field::Cmd | super::Field::Env)).map(|k| k.why.clone()));
                 let spec = Spec { kind: Kind::Process, dir, cmd: c.cmd, env: c.env, port: Some(port), http: c.http, timeout: c.timeout, ..Default::default() };
                 (spec, name, c.app)
             }
@@ -713,6 +723,7 @@ pub fn adopt(change: &mut crate::config_edit::Change, items: &[Item]) -> Result<
         file: tilde(&file_key(&main)),
         added: items.iter().map(|i| i.name.clone()).collect(),
         included_in: None,
+        group: None,
         notes: Vec::new(),
     })
 }
@@ -734,6 +745,8 @@ pub struct Ticked {
     pub fingerprint: String,
     pub with_parent: bool,
     pub avoid: Vec<String>,
+    /// Put them in the project's group ([`super::save::group`]).
+    pub group: bool,
 }
 
 /// Add what was ticked in the list of services found, all of it or nothing, in one
@@ -746,7 +759,7 @@ pub fn save_ticked(
     running: &[(String, String)],
     seen: Option<&Seen>,
     managed: &HashSet<u32>,
-) -> std::result::Result<Vec<super::save::Saved>, Refused> {
+) -> std::result::Result<(Vec<super::save::Saved>, Edited), Refused> {
     save_ticked_in(change, projects, running, seen, managed, &temp_dirs())
 }
 
@@ -758,7 +771,7 @@ fn save_ticked_in(
     seen: Option<&Seen>,
     managed: &HashSet<u32>,
     ignore: &[PathBuf],
-) -> std::result::Result<Vec<super::save::Saved>, Refused> {
+) -> std::result::Result<(Vec<super::save::Saved>, Edited), Refused> {
     let unfit = |e: anyhow::Error| Refused::Unfit(format!("{e:#}"));
     if projects.is_empty() && running.is_empty() {
         return Err(Refused::Unfit("nothing chosen".into()));
@@ -771,7 +784,7 @@ fn save_ticked_in(
         if p.fingerprint != t.fingerprint {
             return Err(Refused::Changed(format!("{} changed since it was shown: look again", p.root)));
         }
-        found.push((p, &t.services));
+        found.push((p, t));
     }
     // What runs, when running items are ticked, and those items as shown.
     let (adopting, items) = match seen {
@@ -785,7 +798,7 @@ fn save_ticked_in(
     let mut names = HashSet::new();
     let adding = found
         .iter()
-        .flat_map(|(p, chosen)| p.services.iter().filter(|f| chosen.contains(&f.name) && f.existing.is_none()))
+        .flat_map(|(p, t)| p.services.iter().filter(|f| t.services.contains(&f.name) && f.existing.is_none()))
         .map(|f| f.name.as_str())
         .chain(items.iter().map(|i| i.name.as_str()));
     for n in adding {
@@ -794,8 +807,12 @@ fn save_ticked_in(
         }
     }
     let mut saved = Vec::new();
-    for (p, chosen) in &found {
-        saved.push(super::save::stage(&mut change, p, chosen).map_err(unfit)?);
+    for (p, t) in &found {
+        let mut s = super::save::stage(&mut change, p, &t.services, false).map_err(unfit)?;
+        if t.group {
+            s.group = Some(super::save::group(&mut change, p, &s.added).map_err(unfit)?);
+        }
+        saved.push(s);
     }
     if let Some(seen) = adopting {
         // A project just added may be what one of these runs: shown again with it
@@ -812,8 +829,7 @@ fn save_ticked_in(
         }
         saved.push(adopt(&mut change, &items).map_err(unfit)?);
     }
-    change.commit().map_err(unfit)?;
-    Ok(saved)
+    Ok((saved, change.commit().map_err(unfit)?))
 }
 
 #[cfg(test)]
@@ -924,15 +940,15 @@ redis\tredis:7\t127.0.0.1:6379->6379/tcp\t\t\t\t\n";
         let project = |dir: &str| {
             let p = detect_as(&top.join(dir), &cfg, &main_ask).unwrap();
             let services = p.services.iter().map(|f| f.name.clone()).collect();
-            Ticked { path: top.join(dir), services, fingerprint: p.fingerprint, with_parent: false, avoid: vec![] }
+            Ticked { path: top.join(dir), services, fingerprint: p.fingerprint, with_parent: false, avoid: vec![], group: false }
         };
         assert_eq!([project("site").services, project("shop").services, project("mono").services], [["site"], ["shop"], ["mono"]]);
         let save = |projects: &[Ticked], running: &[(String, String)]| {
             save_ticked_in(crate::config_edit::Change::begin(&main).unwrap(), projects, running, Some(&seen), &managed, &[])
         };
-        let refused = |r: std::result::Result<Vec<super::super::save::Saved>, Refused>| match r {
+        let refused = |r: std::result::Result<(Vec<super::super::save::Saved>, Edited), Refused>| match r {
             Err(Refused::Unfit(m) | Refused::Changed(m)) => m,
-            Ok(s) => panic!("saved {s:?}"),
+            Ok((s, _)) => panic!("saved {s:?}"),
         };
 
         // The same server twice, under two names: as a project's Compose service or on
@@ -950,7 +966,7 @@ redis\tredis:7\t127.0.0.1:6379->6379/tcp\t\t\t\t\n";
         assert_eq!(std::fs::read_to_string(&main).unwrap(), "# mine\n", "nothing written");
 
         // A project and a container: one change, both added to the main config.
-        let saved = save(&[project("site")], &[run("cache")]).unwrap();
+        let (saved, _) = save(&[project("site")], &[run("cache")]).unwrap();
         assert_eq!(saved.iter().map(|s| s.added.clone()).collect::<Vec<_>>(), [["site"], ["cache"]]);
         let cfg = Config::load(&main).unwrap();
         assert_eq!(cfg.services.keys().collect::<Vec<_>>(), ["cache", "site"]);
@@ -1008,7 +1024,7 @@ redis\tredis:7\t127.0.0.1:6379->6379/tcp\t\t\t\t\n";
         // Saved without the project, it would be named `web`: it keeps the name shown.
         let chosen = [("web-5173".to_string(), r.items[0].fingerprint.clone())];
         let change = crate::config_edit::Change::begin(&main).unwrap();
-        let saved = save_ticked_in(change, &[], &chosen, Some(&seen), &managed, &[]).unwrap();
+        let (saved, _) = save_ticked_in(change, &[], &chosen, Some(&seen), &managed, &[]).unwrap();
         assert_eq!(saved[0].added, ["web-5173"]);
         let text = std::fs::read_to_string(&main).unwrap();
         assert!(text.starts_with(&format!("{}\n# web: node, found running\n", crate::config_edit::HEADER)), "{text}");
