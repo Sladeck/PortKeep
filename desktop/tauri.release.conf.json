@@ -5,7 +5,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENCMjYzQzBDMDJBQUYxQUMKUldTczhhb0NERHdteTVrYmNKVzExem4xTnR2enZ4bFZjeWh1ZEIxcWNqNGdCNEZFNFRkMkZmWkgK",
       "requireSignedVersion": true,
       "endpoints": [
         "https://portkeep.gmmoulin.com/latest.json",
