@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>PortKeep</title>
+  <rect x="50" y="50" width="412" height="412" rx="94" fill="#1C4732"/>
+  <g transform="translate(121 121) scale(2.7)">
+    <path fill="#A5E2C0" d="M12 10h18v14h11V10h18v14h11V10h18v75a5 5 0 0 1-5 5H70V62a20 20 0 0 0-40 0v28H17a5 5 0 0 1-5-5z"/>
+    <path fill="#5FA583" d="M35 90V62a15 15 0 0 1 17-14.800V83z"/>
+  </g>
+</svg>
