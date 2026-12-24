@@ -2208,6 +2208,9 @@ mod tests {
         Reaper(Core::new(Config::parse_str(toml, &dir).unwrap()))
     }
 
+    /// A web server to run as a service: `python3 WEB PORT`.
+    const WEB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/web.py");
+
     /// What is listening on `port`, for diagnosing a collision.
     fn who_listens(port: u16) -> String {
         let out = std::process::Command::new("lsof").args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]).output().unwrap();
@@ -2278,10 +2281,10 @@ mod tests {
         let c = core(&format!(
             r#"
             [services.db]
-            cmd = "exec python3 -m http.server {p1} --bind 127.0.0.1"
+            cmd = "exec python3 '{WEB}' {p1}"
             port = {p1}
             [services.api]
-            cmd = "exec python3 -m http.server {p2} --bind 127.0.0.1"
+            cmd = "exec python3 '{WEB}' {p2}"
             port = {p2}
             needs = ["db"]
             ready = {{ http = "http://127.0.0.1:{p2}/", timeout = 20 }}
@@ -2294,7 +2297,7 @@ mod tests {
             panic!("{:?}\n{}\n{}", r, who_listens(p1), who_listens(p2));
         }
         let lines: Vec<&str> = r.iter().map(|x| x.line.as_str()).collect();
-        assert_eq!(lines, [format!("ok db :{p1}"), format!("ok api :{p2}")]);
+        assert_eq!(lines, [format!("ok db :{p1}"), format!("ok api :{p2}")], "{r:?}");
         assert!(health::port_open(p2).await);
 
         let r = c.start("all").await.unwrap();
@@ -2493,7 +2496,7 @@ mod tests {
     #[tokio::test]
     async fn failure_after_an_earlier_stop_is_still_a_failure() {
         let port = free_port();
-        let c = core(&format!("[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\n"));
+        let c = core(&format!("[services.web]\ncmd = \"exec python3 '{WEB}' {port}\"\nport = {port}\n"));
         assert!(c.start("web").await.unwrap()[0].ok);
         assert!(c.stop("web").await.unwrap()[0].ok);
         let _taken = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -2533,7 +2536,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pk-reload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, format!("[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\n")).unwrap();
+        std::fs::write(&path, format!("[services.web]\ncmd = \"exec python3 '{WEB}' {port}\"\nport = {port}\n")).unwrap();
         let c = Reaper(Core::new(Config::load(&path).unwrap()));
         assert!(c.start("web").await.unwrap()[0].ok);
         c.with_rt("web", |r| r.port_open = true);
@@ -2579,11 +2582,11 @@ mod tests {
         let c = core(&format!(
             r#"
             [services.secret-db]
-            cmd = "exec python3 -m http.server {p1} --bind 127.0.0.1"
+            cmd = "exec python3 '{WEB}' {p1}"
             port = {p1}
             ai = false
             [services.api]
-            cmd = "exec python3 -m http.server {p2} --bind 127.0.0.1"
+            cmd = "exec python3 '{WEB}' {p2}"
             port = {p2}
             needs = ["secret-db"]
             [groups]
@@ -2681,7 +2684,7 @@ mod tests {
     async fn a_hidden_service_that_has_the_port_is_not_named_where_agents_read() {
         let port = free_port();
         let c = core(&format!(
-            "[services.vault]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\nai = false\n\
+            "[services.vault]\ncmd = \"exec python3 '{WEB}' {port}\"\nport = {port}\nai = false\n\
              [services.web]\ncmd = \"true\"\nport = {port}\n",
         ));
         c.start("vault").await.unwrap();
@@ -2952,7 +2955,7 @@ mod tests {
     async fn a_changed_service_says_so_until_its_next_start() {
         let (p1, p2) = (free_port(), free_port());
         let toml = |port: u16, idle: &str| {
-            format!("[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\n[services.idle]\ncmd = \"{idle}\"\n")
+            format!("[services.web]\ncmd = \"exec python3 '{WEB}' {port}\"\nport = {port}\n[services.idle]\ncmd = \"{idle}\"\n")
         };
         let (c, path) = core_of_file("changed", &toml(p1, "true"));
         let changed = || c.snapshot().services.iter().filter(|s| s.changed).map(|s| s.name.clone()).collect::<Vec<_>>();
@@ -2988,7 +2991,7 @@ mod tests {
         let (l, shared) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), free_port());
         let taken = l.local_addr().unwrap().port();
         let c = core(&format!(
-            "[services.a]\ncmd = \"exec python3 -m http.server {shared} --bind 127.0.0.1\"\nport = {shared}\n\
+            "[services.a]\ncmd = \"exec python3 '{WEB}' {shared}\"\nport = {shared}\n\
              [services.b]\ncmd = \"true\"\nport = {shared}\n[services.c]\ncmd = \"true\"\nport = {taken}\n[services.d]\ncmd = \"true\"\nport = {}\n",
             free_port()
         ));
@@ -3085,11 +3088,11 @@ mod tests {
         format!(
             r#"
             [services.db]
-            cmd = "exec python3 -m http.server {p1} --bind 127.0.0.1"
+            cmd = "exec python3 '{WEB}' {p1}"
             port = {p1}
             stop_timeout = 1
             [services.api]
-            cmd = "exec python3 -m http.server {p2} --bind 127.0.0.1"
+            cmd = "exec python3 '{WEB}' {p2}"
             port = {p2}
             needs = ["db"]
             stop_timeout = 1
@@ -3245,7 +3248,7 @@ mod tests {
         let path_b = session_path("crash-b");
         let port = free_port();
         let toml = format!(
-            "[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\nstop_timeout = 1\n[settings]\nrestore_on_launch = \"always\"\n"
+            "[services.web]\ncmd = \"exec python3 '{WEB}' {port}\"\nport = {port}\nstop_timeout = 1\n[settings]\nrestore_on_launch = \"always\"\n"
         );
         let a = core_saving(&toml, &path_a);
         assert!(a.start("web").await.unwrap()[0].ok);
@@ -3466,7 +3469,7 @@ mod tests {
     #[tokio::test]
     async fn an_open_connection_marks_a_service_used() {
         let port = free_port();
-        let c = core(&format!("[services.web]\ncmd = \"exec python3 -m http.server {port} --bind 127.0.0.1\"\nport = {port}\nstop_timeout = 1\n"));
+        let c = core(&format!("[services.web]\ncmd = \"exec python3 '{WEB}' {port}\"\nport = {port}\nstop_timeout = 1\n"));
         assert!(c.start("web").await.unwrap()[0].ok);
         let before = Instant::now() - Duration::from_secs(600);
         c.with_rt("web", |r| r.last_used = Some(before));
