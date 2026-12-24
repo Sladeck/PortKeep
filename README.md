@@ -13,7 +13,21 @@ favourites, batch start and stop and service editing (milestone 6), updates from
 the app, and a window that shows the list and what you open from it side by side, with
 everything edited in place.
 
-## Run
+## Download
+
+**[Download the latest version](https://github.com/Sladeck/PortKeep/releases/latest)**:
+
+- **Mac** (macOS 11 or later): open `PortKeep-Apple-silicon.dmg` (M1 or later) or
+  `PortKeep-Intel.dmg` and move PortKeep to Applications. The app is not notarized by Apple, so macOS warns the first time you open
+  it: allow it in System Settings, Privacy & Security.
+- **Windows** (10 or later, x64): run `PortKeep-setup.exe`. It is not signed either: in the
+  warning, select More info, then Run anyway.
+- **Linux** (x86-64, Ubuntu 22.04 or as recent): `chmod +x PortKeep.AppImage` and open it.
+
+The Windows and Linux versions are new and not tested yet (see [Known gaps](#known-gaps)). After
+that, PortKeep offers new versions itself (see [Updates](#updates)).
+
+## Run from source
 
 ```bash
 cargo run -p portkeep-desktop -- --config examples/demo.toml   # demo stack
@@ -98,17 +112,20 @@ updates** there looks at once.
   started, and opens again. `restore_on_launch` decides whether they start again (see
   [Session restore](#session-restore)).
 - If anything fails, the version you have stays, and the banner says why.
-- A check is one request to GitHub for `latest.json` of the latest release. It sends
-  nothing about you or your services.
+- A check asks `portkeep.gmmoulin.com` for `latest.json` of the latest release, and GitHub
+  if that address does not answer. It sends nothing about you or your services.
 - macOS cannot replace an app opened from its disk image or straight from Downloads: move
   it to Applications first.
 - Only release builds update themselves. One built from source says so in Settings.
 
 ## Releases
 
-A tag builds the macOS app, for Apple silicon and Intel, into a draft release
-(`.github/workflows/release.yml`). Publishing the draft is what offers it to installed
-apps.
+A tag builds the app for macOS (one for Apple silicon, one for Intel), Windows and Linux into a draft
+release (`.github/workflows/release.yml`). Publishing the draft is what offers it to
+installed apps.
+
+To try the builds without a tag or a signing key, run the workflow by hand: Actions,
+Release, Run workflow. The apps are on the run's page; nothing is released.
 
 Once, before the first release, make the key pair that signs updates:
 
@@ -128,7 +145,7 @@ Then, for each release:
 1. Set the version in `desktop/Cargo.toml` and `Cargo.toml`, run `cargo check --workspace`
    to update `Cargo.lock`, and commit.
 2. Tag that commit with the version, like `v0.2.0`, and push the tag to GitHub.
-3. Try the app in the draft release, then publish it. Not as a pre-release: installed apps
+3. Try the apps in the draft release, then publish it. Not as a pre-release: installed apps
    only see the latest full release.
 
 The app is not signed with an Apple Developer ID or notarized, so macOS warns at the first
@@ -687,10 +704,9 @@ from `restore`, `start-all` and `stop-all`: agents keep their five tools.
 ## Known gaps
 
 - Windows: code paths exist (cmd.exe, CREATE_NEW_PROCESS_GROUP, taskkill /T) but are
-  not compiled or tested yet. Children that outlive their parent need a Job Object.
-- Desktop app: tested on macOS only. The Windows and Linux bundles are configured
-  but untested, and releases do not include them; on Linux the tray needs a desktop with
-  tray support.
+  not tested yet. Children that outlive their parent need a Job Object.
+- Desktop app: tested on macOS only. Releases include Windows and Linux, but
+  those are untested; on Linux the tray needs a desktop with tray support.
 - Processes left by an earlier PortKeep that was killed with SIGKILL are stopped at the
   next launch, not adopted, so they restart (after a short gap) rather than carry on.
   On Windows they are not tracked yet.

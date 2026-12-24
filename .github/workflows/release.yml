@@ -1,17 +1,22 @@
-# Push a tag like v0.2.0 to build the macOS app, for Apple silicon and Intel, into a draft
-# release. Installed apps are offered it once you publish the draft. See README, "Releases".
+# Push a tag like v0.2.0 to build the app for macOS, Windows and Linux into a draft release.
+# Installed apps are offered it once you publish the draft. See README, "Releases".
+#
+# Run by hand (Actions, Release, Run workflow), it is a trial: it builds the same apps without
+# the updater, so without the signing key, and leaves them on the run's page. No release.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  macos:
-    runs-on: macos-26
+  check:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
     defaults:
       run:
         working-directory: desktop
@@ -29,32 +34,129 @@ jobs:
           if [ -z "$(jq -r .plugins.updater.pubkey tauri.release.conf.json)" ] || [ -z "$KEY" ]; then
             echo "::error::Updates need a signing key: see README, Releases"; exit 1
           fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
 
+  build:
+    needs: check
+    # A trial skips the check, and builds all the same.
+    if: ${{ !cancelled() && needs.check.result != 'failure' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One app per kind of Mac: half the size of one that holds both.
+          - name: mac-apple-silicon
+            system: macos
+            runner: macos-26
+            bundles: app,dmg
+            target: aarch64-apple-darwin
+            file: PortKeep-Apple-silicon
+          - name: mac-intel
+            system: macos
+            runner: macos-26
+            bundles: app,dmg
+            target: x86_64-apple-darwin
+            file: PortKeep-Intel
+          - name: windows
+            system: windows
+            runner: windows-2025
+            bundles: nsis
+            target: x86_64-pc-windows-msvc
+          # The oldest Ubuntu there is: the app needs the glibc it was built with, or newer.
+          - name: linux
+            system: linux
+            runner: ubuntu-22.04
+            bundles: appimage
+            target: x86_64-unknown-linux-gnu
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare Rust
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Prepare Linux
+        if: matrix.system == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev \
+            libssl-dev libayatana-appindicator3-dev librsvg2-dev xdg-utils
+
+      # The tests start services with sh, so not on Windows. Once on macOS is enough.
       - name: Test
+        if: matrix.name == 'mac-apple-silicon' || matrix.name == 'linux'
         run: cargo test --workspace --locked
 
       - name: Build
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Half the size, for a slower build.
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_PROFILE_RELEASE_LTO: "true"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CONFIG: ${{ github.event_name == 'push' && '--config tauri.release.conf.json' || '' }}
+        run: npx --yes @tauri-apps/cli@2.13.1 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} $CONFIG -- --locked
+
+      # The names have no version, so that download links never change.
+      - name: Collect
         run: |
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          npx --yes @tauri-apps/cli@2.13.1 build --target universal-apple-darwin --config tauri.release.conf.json -- --locked
+          mkdir "$GITHUB_WORKSPACE/apps"
+          cd "$GITHUB_WORKSPACE/target/${{ matrix.target }}/release/bundle"
+          # Each, and its signature: from where, to which name.
+          collect() {
+            cp "$1" "$GITHUB_WORKSPACE/apps/$2"
+            if [ "$GITHUB_EVENT_NAME" = push ]; then cp "$1.sig" "$GITHUB_WORKSPACE/apps/$2.sig"; fi
+          }
+          case ${{ matrix.system }} in
+            macos)
+              cp dmg/*.dmg "$GITHUB_WORKSPACE/apps/${{ matrix.file }}.dmg"
+              if [ "$GITHUB_EVENT_NAME" = push ]; then collect macos/PortKeep.app.tar.gz ${{ matrix.file }}.app.tar.gz; fi ;;
+            windows) collect nsis/*-setup.exe PortKeep-setup.exe ;;
+            linux) collect appimage/*.AppImage PortKeep.AppImage ;;
+          esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: apps/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.build.result == 'success' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: apps
+          merge-multiple: true
 
       - name: Create the draft release
+        working-directory: apps
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir "$RUNNER_TEMP/release"
-          cd "$RUNNER_TEMP/release"
-          bundle="$GITHUB_WORKSPACE/target/universal-apple-darwin/release/bundle"
-          cp "$bundle"/dmg/*.dmg .
-          cp "$bundle/macos/PortKeep.app.tar.gz" .
-          # What installed apps read: the version, and the signed app for each kind of Mac.
-          jq -n --arg version "$VERSION" \
-            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/PortKeep.app.tar.gz" \
-            --arg signature "$(cat "$bundle/macos/PortKeep.app.tar.gz.sig")" \
-            '{version: $version, platforms: ({url: $url, signature: $signature} | {"darwin-aarch64": ., "darwin-x86_64": .})}' > latest.json
+          # What installed apps read: the version, and the signed app for each system.
+          jq -n --arg version "${GITHUB_REF_NAME#v}" \
+            --arg from "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
+            --rawfile silicon PortKeep-Apple-silicon.app.tar.gz.sig \
+            --rawfile intel PortKeep-Intel.app.tar.gz.sig \
+            --rawfile windows PortKeep-setup.exe.sig \
+            --rawfile linux PortKeep.AppImage.sig \
+            'def app(name; signature): {url: "\($from)/\(name)", signature: (signature | rtrimstr("\n"))};
+            {version: $version, platforms: {
+                "darwin-aarch64": app("PortKeep-Apple-silicon.app.tar.gz"; $silicon),
+                "darwin-x86_64": app("PortKeep-Intel.app.tar.gz"; $intel),
+                "windows-x86_64": app("PortKeep-setup.exe"; $windows),
+                "linux-x86_64": app("PortKeep.AppImage"; $linux)
+              }}' > latest.json
+          rm ./*.sig
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
-            --title "PortKeep $VERSION" ./*
+            --title "PortKeep ${GITHUB_REF_NAME#v}" ./*
