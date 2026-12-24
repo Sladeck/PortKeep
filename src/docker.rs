@@ -20,6 +20,8 @@ pub struct Output {
 async fn exec(args: &[String], cwd: Option<&Path>, limit: Duration) -> Result<Output, String> {
     let mut c = Command::new("docker");
     c.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(crate::proc::CREATE_NO_WINDOW);
     if let Some(d) = cwd {
         c.current_dir(d);
     }

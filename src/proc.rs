@@ -38,6 +38,32 @@ pub fn spawn(svc: &Service) -> std::io::Result<(tokio::process::Child, Outputs)>
     }
 }
 
+/// Windows: open no console window for a program the app runs, which has no console itself.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// What to undo in the environment that an AppImage mounted at `appdir` gave us, for a program
+/// that is not in it: the image puts its own Python, libraries and tools before the system's.
+/// `None` removes the variable.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn outside_app_image(
+    vars: impl Iterator<Item = (String, String)>,
+    appdir: &str,
+) -> Vec<(String, Option<String>)> {
+    let inside = |part: &str| part.strip_prefix(appdir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    vars.filter_map(|(name, value)| {
+        if matches!(name.as_str(), "APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "PYTHONDONTWRITEBYTECODE") {
+            return Some((name, None));
+        }
+        if !value.split(':').any(inside) {
+            return None;
+        }
+        let kept: Vec<&str> = value.split(':').filter(|part| !part.is_empty() && !inside(part)).collect();
+        Some((name, (!kept.is_empty()).then(|| kept.join(":"))))
+    })
+    .collect()
+}
+
 /// The shell command for a process service, in its own process group.
 fn command(svc: &Service) -> Command {
     let cmd = svc.cmd.as_deref().unwrap_or_default();
@@ -52,13 +78,24 @@ fn command(svc: &Service) -> Command {
     #[cfg(windows)]
     let mut c = {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = Command::new("cmd.exe");
         // cmd.exe resolves npm.cmd / yarn.cmd and other batch shims.
-        c.args(["/D", "/S", "/C"]).arg(cmd);
+        // /S takes off the outer quotes and leaves the rest as written; `arg` would escape
+        // the quotes inside in a way that cmd.exe does not read.
+        c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{cmd}\""));
         c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
         c
     };
+    #[cfg(target_os = "linux")]
+    if let Ok(appdir) = std::env::var("APPDIR") {
+        let vars = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+        for (name, value) in outside_app_image(vars, &appdir) {
+            match value {
+                Some(value) => c.env(name, value),
+                None => c.env_remove(name),
+            };
+        }
+    }
     c.current_dir(&svc.dir)
         .envs(&svc.env)
         .stdin(Stdio::null())
@@ -78,6 +115,7 @@ pub fn signal_group(pgid: u32, force: bool) {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         let pid = pgid.to_string();
         let mut args = vec!["/PID", pid.as_str(), "/T"];
         if force {
@@ -85,6 +123,7 @@ pub fn signal_group(pgid: u32, force: bool) {
         }
         let _ = std::process::Command::new("taskkill")
             .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -101,9 +140,11 @@ pub fn group_alive(pgid: u32) -> bool {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
         // Without a Job Object only the leader can be tracked; check it is still listed.
         let out = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pgid}"), "/NH", "/FO", "CSV"])
+            .creation_flags(CREATE_NO_WINDOW)
             .stderr(Stdio::null())
             .output();
         match out {
@@ -205,5 +246,33 @@ pub async fn terminate_group(pgid: u32, grace: Duration) {
         signal_group(pgid, true);
         signal_escaped(&escaped, true);
         wait_gone(pgid, Duration::from_secs(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn services_leave_the_app_image() {
+        let app = "/tmp/.mount_PortKeAb12";
+        let vars = [
+            ("PATH", "/tmp/.mount_PortKeAb12/usr/bin/:/tmp/.mount_PortKeAb12/bin/:/home/me/.local/bin:/usr/bin"),
+            ("PYTHONHOME", "/tmp/.mount_PortKeAb12/usr/"),
+            ("LD_LIBRARY_PATH", "/tmp/.mount_PortKeAb12/usr/lib/:"),
+            ("APPDIR", app),
+            ("APPIMAGE", "/home/me/PortKeep.AppImage"),
+            ("NEAR", "/tmp/.mount_PortKeAb123/x"),
+            ("API_URL", "http://localhost:8000"),
+        ];
+        let got = outside_app_image(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())), app);
+        let want = [
+            ("PATH", Some("/home/me/.local/bin:/usr/bin")),
+            ("PYTHONHOME", None),
+            ("LD_LIBRARY_PATH", None),
+            ("APPDIR", None),
+            ("APPIMAGE", None),
+        ];
+        assert_eq!(got, want.map(|(k, v)| (k.to_string(), v.map(String::from))));
     }
 }
