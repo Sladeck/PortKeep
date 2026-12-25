@@ -122,7 +122,8 @@ updates** there looks at once.
 
 A tag builds the app for macOS (one for Apple silicon, one for Intel), Windows and Linux into a draft
 release (`.github/workflows/release.yml`). Publishing the draft is what offers it to
-installed apps.
+installed apps. They update from the files named `PortKeep-update` and `.app.tar.gz`, so that the
+website can count the downloads of the others.
 
 To try the builds without a tag or a signing key, run the workflow by hand: Actions,
 Release, Run workflow. The apps are on the run's page; nothing is released.

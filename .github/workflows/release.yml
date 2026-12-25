@@ -102,22 +102,28 @@ jobs:
           CONFIG: ${{ github.event_name == 'push' && '--config tauri.release.conf.json' || '' }}
         run: npx --yes @tauri-apps/cli@2.13.1 build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} $CONFIG -- --locked
 
-      # The names have no version, so that download links never change.
+      # The names have no version, so that download links never change. Installed apps update from
+      # files of their own, even where they are the same: the website counts the others as downloads.
       - name: Collect
         run: |
           mkdir "$GITHUB_WORKSPACE/apps"
           cd "$GITHUB_WORKSPACE/target/${{ matrix.target }}/release/bundle"
-          # Each, and its signature: from where, to which name.
-          collect() {
+          # The file to update from, and its signature: from where, to which name. None in a trial.
+          update() {
+            if [ "$GITHUB_EVENT_NAME" != push ]; then return; fi
             cp "$1" "$GITHUB_WORKSPACE/apps/$2"
-            if [ "$GITHUB_EVENT_NAME" = push ]; then cp "$1.sig" "$GITHUB_WORKSPACE/apps/$2.sig"; fi
+            cp "$1.sig" "$GITHUB_WORKSPACE/apps/$2.sig"
           }
           case ${{ matrix.system }} in
             macos)
               cp dmg/*.dmg "$GITHUB_WORKSPACE/apps/${{ matrix.file }}.dmg"
-              if [ "$GITHUB_EVENT_NAME" = push ]; then collect macos/PortKeep.app.tar.gz ${{ matrix.file }}.app.tar.gz; fi ;;
-            windows) collect nsis/*-setup.exe PortKeep-setup.exe ;;
-            linux) collect appimage/*.AppImage PortKeep.AppImage ;;
+              update macos/PortKeep.app.tar.gz ${{ matrix.file }}.app.tar.gz ;;
+            windows)
+              cp nsis/*-setup.exe "$GITHUB_WORKSPACE/apps/PortKeep-setup.exe"
+              update nsis/*-setup.exe PortKeep-update.exe ;;
+            linux)
+              cp appimage/*.AppImage "$GITHUB_WORKSPACE/apps/PortKeep.AppImage"
+              update appimage/*.AppImage PortKeep-update.AppImage ;;
           esac
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -148,14 +154,14 @@ jobs:
             --arg from "https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
             --rawfile silicon PortKeep-Apple-silicon.app.tar.gz.sig \
             --rawfile intel PortKeep-Intel.app.tar.gz.sig \
-            --rawfile windows PortKeep-setup.exe.sig \
-            --rawfile linux PortKeep.AppImage.sig \
+            --rawfile windows PortKeep-update.exe.sig \
+            --rawfile linux PortKeep-update.AppImage.sig \
             'def app(name; signature): {url: "\($from)/\(name)", signature: (signature | rtrimstr("\n"))};
             {version: $version, platforms: {
                 "darwin-aarch64": app("PortKeep-Apple-silicon.app.tar.gz"; $silicon),
                 "darwin-x86_64": app("PortKeep-Intel.app.tar.gz"; $intel),
-                "windows-x86_64": app("PortKeep-setup.exe"; $windows),
-                "linux-x86_64": app("PortKeep.AppImage"; $linux)
+                "windows-x86_64": app("PortKeep-update.exe"; $windows),
+                "linux-x86_64": app("PortKeep-update.AppImage"; $linux)
               }}' > latest.json
           rm ./*.sig
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
