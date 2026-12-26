@@ -1,5 +1,5 @@
 # Push a tag like v0.2.0 to build the app for macOS, Windows and Linux into a draft release.
-# Installed apps are offered it once you publish the draft. See README, "Releases".
+# Installed apps are offered it once you publish the draft. See docs/development.md, "Releases".
 #
 # Run by hand (Actions, Release, Run workflow), it is a trial: it builds the same apps without
 # the updater, so without the signing key, and leaves them on the run's page. No release.
@@ -32,7 +32,7 @@ jobs:
             echo "::error::The tag is $GITHUB_REF_NAME, but desktop/Cargo.toml says $version"; exit 1
           fi
           if [ -z "$(jq -r .plugins.updater.pubkey tauri.release.conf.json)" ] || [ -z "$KEY" ]; then
-            echo "::error::Updates need a signing key: see README, Releases"; exit 1
+            echo "::error::Updates need a signing key: see docs/development.md, Releases"; exit 1
           fi
 
   build:
