@@ -19,6 +19,8 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 const POLL_EVERY: Duration = Duration::from_secs(2);
+/// How long a poll waits for Docker, which may hang, before it goes on with the ports.
+const DOCKER_PATIENCE: Duration = Duration::from_secs(1);
 /// Memory is sampled less often than state: `docker stats` alone takes two seconds.
 const MEM_EVERY: Duration = Duration::from_secs(10);
 /// Memory is also measured this long after a start, for what is shown.
@@ -371,6 +373,8 @@ pub struct Core {
     listing: Listing,
     /// Who holds a port that a service wants, and when that was looked up.
     holders: Mutex<HashMap<u16, (Holder, Instant)>>,
+    /// Held while Docker is asked for the state of the containers, by one poll at a time.
+    asking_docker: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Marks services as part of a start, or a stop, in progress until dropped. None of them is
@@ -484,6 +488,7 @@ impl Core {
             // Beside the session file; a core that saves no session saves no stars either.
             listing: Listing::beside(session.file_path()),
             holders: Mutex::default(),
+            asking_docker: Arc::default(),
             cfg: RwLock::new((Arc::new(cfg), 0)),
             rt: Mutex::default(),
             starts: Mutex::default(),
@@ -1950,7 +1955,9 @@ impl Core {
         self.enforce_budget().await;
     }
 
-    /// Mark services with an established connection on their port as used.
+    /// Mark services with an established connection on their port as used. A container also
+    /// while it is not known to run: Docker may be late to say so, and the budget would stop
+    /// it as the least recently used.
     async fn mark_traffic(&self) {
         let Some(ports) = memory::busy_ports().await else {
             // No table on this platform: last used comes from starts and log views only.
@@ -1963,7 +1970,7 @@ impl Core {
         for svc in cfg.services.values() {
             if let Some(r) = rt.get_mut(&svc.name)
                 && r.live(svc).port.is_some_and(|p| ports.contains(&p))
-                && matches!(r.state, State::Running | State::Starting)
+                && (svc.kind != Kind::Process || matches!(r.state, State::Running | State::Starting))
             {
                 r.last_used = Some(now);
             }
@@ -2082,8 +2089,39 @@ impl Core {
                 });
             }
         }
+        // Before the ports, so that a container found running is not taken for another
+        // program on its port. One that Docker is slow to tell of is seen by a later poll.
+        if live.iter().any(|s| s.kind != Kind::Process)
+            && let Ok(asking) = self.asking_docker.clone().try_lock_owned()
+        {
+            let core = self.clone();
+            let asked = tokio::spawn(async move {
+                core.refresh_containers(&live).await;
+                drop(asking);
+            });
+            let _ = tokio::time::timeout(DOCKER_PATIENCE, asked).await;
+        }
+        let mut held = Vec::new();
+        while let Some(Ok(((name, epoch), port, open))) = set.join_next().await {
+            let idle = self.with_named(&name, |r| {
+                if r.op_epoch == epoch {
+                    r.port_open = open;
+                    if open || r.state != State::Running {
+                        r.closed_since = None;
+                    } else {
+                        r.closed_since.get_or_insert_with(Instant::now);
+                    }
+                }
+                open && !is_active(r.state)
+            });
+            held.extend((idle == Some(true)).then_some(port));
+        }
+        self.look_up_holders(&held).await;
+    }
+
+    async fn refresh_containers(&self, live: &[Service]) {
         let mut compose_files = BTreeMap::new();
-        for svc in &live {
+        for svc in live {
             match svc.kind {
                 Kind::Docker => self.refresh_container(svc).await,
                 Kind::Compose => {
@@ -2102,22 +2140,6 @@ impl Core {
                 self.apply_container_state(svc, st.map_err(Clone::clone), look, true);
             }
         }
-        let mut held = Vec::new();
-        while let Some(Ok(((name, epoch), port, open))) = set.join_next().await {
-            let idle = self.with_named(&name, |r| {
-                if r.op_epoch == epoch {
-                    r.port_open = open;
-                    if open || r.state != State::Running {
-                        r.closed_since = None;
-                    } else {
-                        r.closed_since.get_or_insert_with(Instant::now);
-                    }
-                }
-                open && !is_active(r.state)
-            });
-            held.extend((idle == Some(true)).then_some(port));
-        }
-        self.look_up_holders(&held).await;
     }
 
     async fn refresh_container(&self, svc: &Service) {
@@ -3012,6 +3034,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ports_are_told_while_docker_has_yet_to_answer() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = core(&format!(
+            "[services.db]\ntype = \"docker\"\ncontainer = \"portkeep-test-none\"\n[services.web]\ncmd = \"true\"\nport = {}\n",
+            l.local_addr().unwrap().port()
+        ));
+        let _asking = c.asking_docker.clone().try_lock_owned().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), c.poll()).await.expect("does not wait for Docker");
+        let s = c.snapshot().services;
+        assert!(s.iter().any(|s| s.name == "web" && s.port_open && s.held_by.is_some()), "{s:?}");
+    }
+
+    #[tokio::test]
     async fn a_port_is_quiet_once_it_has_been_closed_for_a_while() {
         let c = core(&format!("[services.a]\ncmd = \"exec sleep 300\"\nport = {}\nready = {{ log = \"\" }}\n", free_port()));
         c.with_rt("a", |r| r.state = State::Running);
@@ -3480,6 +3515,22 @@ mod tests {
         c.mark_traffic().await;
         assert!(c.with_rt("web", |r| r.last_used).unwrap() > before);
         c.stop("web").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_container_in_use_is_marked_before_docker_says_that_it_runs() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let c = core(&format!(
+            "[services.db]\ntype = \"docker\"\ncontainer = \"portkeep-test-none\"\nport = {port}\n[services.web]\ncmd = \"true\"\nport = {port}\n"
+        ));
+        let _conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.with_rt("db", |r| r.state = State::Stopped);
+        c.with_rt("web", |r| r.state = State::Stopped);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.mark_traffic().await;
+        assert!(c.with_rt("db", |r| r.last_used).is_some());
+        assert!(c.with_rt("web", |r| r.last_used).is_none(), "a process that does not run is not in use");
     }
 
     #[tokio::test]
