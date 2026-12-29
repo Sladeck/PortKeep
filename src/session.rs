@@ -82,11 +82,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
-        let mut f = File::create(&tmp)?;
+        let mut f = create_like(&tmp, path)?;
         f.write_all(bytes)?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            f.set_permissions(meta.permissions())?;
-        }
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
         // Make the rename itself durable (not possible on Windows, nor needed there).
@@ -98,6 +95,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write().inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// Create `new`, empty, with the permissions of `like` if that exists. No one else can open
+/// it before it has them: what is saved may hold secrets, in a service's `env`. What a crash
+/// left there is not written to, since someone may have it open.
+fn create_like(new: &Path, like: &Path) -> std::io::Result<File> {
+    let kept = std::fs::metadata(like).ok().map(|m| m.permissions());
+    let _ = std::fs::remove_file(new);
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if kept.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    let f = options.open(new)?;
+    if let Some(p) = kept {
+        f.set_permissions(p)?;
+    }
+    Ok(f)
 }
 
 /// Saved services still in the config, in start order, and the names that are gone.
@@ -348,6 +364,30 @@ mod tests {
         // Unknown fields and missing ones are tolerated, so older and newer files still load.
         std::fs::write(dir.join("old.json"), "{\"wanted\": [\"a\"], \"later\": 1}").unwrap();
         assert_eq!(load(&dir.join("old.json")).unwrap().wanted.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_private_before_it_has_content_and_stays_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("private");
+        let (path, new) = (dir.join("config.toml"), dir.join("new"));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for m in [0o600, 0o640, 0o644] {
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+            // Also over what a crash left, open to all and still held open by someone.
+            std::fs::write(&new, "left").unwrap();
+            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let held = File::open(&new).unwrap();
+            let mut f = create_like(&new, &path).unwrap();
+            assert_eq!((mode(&new), f.metadata().unwrap().len()), (m, 0));
+            f.write_all(b"secret").unwrap();
+            assert_eq!(std::io::read_to_string(held).unwrap(), "left");
+            write_atomic(&path, b"saved").unwrap();
+            assert_eq!((mode(&path), std::fs::read(&path).unwrap().as_slice()), (m, &b"saved"[..]));
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
