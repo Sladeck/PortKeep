@@ -214,8 +214,6 @@ fn check(path: &std::path::Path) -> ExitCode {
     }
 }
 
-/// `detect [PATH] [--write]`: print the services found in a project folder as TOML, or
-/// add them to the config and reload the running core.
 /// A path for a command line to copy: quoted when it has to be, `~/` kept outside the quotes.
 fn shell_path(p: &str) -> String {
     let plain = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@".contains(c));
@@ -298,6 +296,8 @@ async fn discover_cmd(args: &Args) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `detect [PATH] [--write]`: print the services found in a project folder as TOML, or
+/// add them to the config and reload the running core.
 async fn detect_cmd(args: &Args) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_default();
     let path = config::resolve_path(&cwd, args.positional.first().map(String::as_str).unwrap_or("."));

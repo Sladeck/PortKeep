@@ -194,7 +194,7 @@ mod tests {
             budget: false,
             kept_for: vec![],
         };
-        assert_eq!(ops(&[r.clone()], 300), "failed api: exited with code 1 during startup\n  Error: no DB");
+        assert_eq!(ops(std::slice::from_ref(&r), 300), "failed api: exited with code 1 during startup\n  Error: no DB");
         assert_eq!(ops(&[r], 5), "failed api: exited with code 1 during startup\n  Error …");
     }
 

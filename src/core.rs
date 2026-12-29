@@ -1570,11 +1570,11 @@ impl Core {
             if self.with_rt(&svc.name, |r| r.stop_requested) {
                 bail!("stopped before it was ready");
             }
-            if let Some(rx) = &exited {
-                if *rx.borrow() {
-                    let why = self.with_rt(&svc.name, |r| r.error.clone()).unwrap_or_else(|| "exited".into());
-                    bail!("{why} during startup");
-                }
+            if let Some(rx) = &exited
+                && *rx.borrow()
+            {
+                let why = self.with_rt(&svc.name, |r| r.error.clone()).unwrap_or_else(|| "exited".into());
+                bail!("{why} during startup");
             }
             let mut healthy = true;
             if svc.kind != Kind::Process {
@@ -1591,25 +1591,19 @@ impl Core {
                 }
             }
             let mut ok = healthy && begin.elapsed() >= min_alive;
-            if ok {
-                if let Some(p) = port {
-                    ok = if svc.kind == Kind::Process { health::port_open(p).await } else { health::port_serving(p).await };
-                }
+            if ok && let Some(p) = port {
+                ok = if svc.kind == Kind::Process { health::port_open(p).await } else { health::port_serving(p).await };
             }
-            if ok {
-                if let Some(url) = &ready.http {
-                    ok = health::http_ok(url).await;
-                }
+            if ok && let Some(url) = &ready.http {
+                ok = health::http_ok(url).await;
             }
-            if ok {
-                if let Some(re) = &log_re {
-                    ok = match svc.kind {
-                        Kind::Process => self.with_rt(&svc.name, |r| r.logs.any_since(log_seq, re)),
-                        _ => docker::logs(svc, 2000, Some(since_unix))
-                            .await
-                            .is_ok_and(|t| t.lines().any(|l| re.is_match(&logs::strip_ansi(l)))),
-                    };
-                }
+            if ok && let Some(re) = &log_re {
+                ok = match svc.kind {
+                    Kind::Process => self.with_rt(&svc.name, |r| r.logs.any_since(log_seq, re)),
+                    _ => docker::logs(svc, 2000, Some(since_unix))
+                        .await
+                        .is_ok_and(|t| t.lines().any(|l| re.is_match(&logs::strip_ansi(l)))),
+                };
             }
             if ok {
                 return Ok(());
@@ -1729,13 +1723,12 @@ impl Core {
                 r.state = State::Stopping;
             }
         });
-        if running {
-            if let Err(e) = docker::stop(svc).await {
-                if !starting {
-                    self.with_rt(&svc.name, |r| r.state = State::Running);
-                    bail!(e);
-                }
-            }
+        if running
+            && let Err(e) = docker::stop(svc).await
+            && !starting
+        {
+            self.with_rt(&svc.name, |r| r.state = State::Running);
+            bail!(e);
         }
         self.with_rt(&svc.name, |r| {
             r.op_epoch += 1;

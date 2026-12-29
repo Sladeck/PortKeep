@@ -185,10 +185,10 @@ pub fn default_config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("PORTKEEP_CONFIG").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
-    if cfg!(windows) {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("portkeep").join("config.toml");
-        }
+    if cfg!(windows)
+        && let Some(appdata) = std::env::var_os("APPDATA")
+    {
+        return PathBuf::from(appdata).join("portkeep").join("config.toml");
     }
     home_dir().unwrap_or_default().join(".config").join("portkeep").join("config.toml")
 }

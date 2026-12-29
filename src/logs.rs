@@ -134,8 +134,11 @@ pub fn strip_ansi(s: &str) -> String {
                         }
                     }
                 }
+                // Others: any of 0x20..=0x2f, then one final character. `ESC ( B` picks a
+                // character set, for one.
                 Some(_) => {
-                    chars.next();
+                    while chars.next_if(|c2| ('\x20'..='\x2f').contains(c2)).is_some() {}
+                    chars.next_if(|c2| ('\x30'..='\x7e').contains(c2));
                 }
                 None => {}
             }
@@ -168,6 +171,10 @@ mod tests {
         assert_eq!(strip_ansi("\x1b[32mready\x1b[0m in 300ms"), "ready in 300ms");
         assert_eq!(strip_ansi("\x1b]8;;http://x\x07link\x1b]8;;\x07"), "link");
         assert_eq!(strip_ansi("a\rb\tc"), "ab\tc");
+        // What `tput sgr0` prints, and a two-character sequence.
+        assert_eq!(strip_ansi("\x1b[1mready\x1b(B\x1b[m now\x1b7!"), "ready now!");
+        // One cut short does not take the start of the next.
+        assert_eq!(strip_ansi("\x1b(\x1b[31mred\x1b\x1b[0m\x1b("), "red");
     }
 
     #[test]

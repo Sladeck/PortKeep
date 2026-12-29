@@ -822,8 +822,6 @@ impl Proposal {
         self.services.iter().filter(|f| f.selected).map(|f| f.name.clone()).collect()
     }
 
-    /// One service as TOML, with its `needs` limited to services that will exist.
-    /// Also returns the `needs` it dropped.
     /// A path of the project as the target file writes it: relative to the project
     /// folder in its own file, in full in the main config. `None`: the file's folder.
     fn path(&self, rel: &str) -> Option<String> {
@@ -833,6 +831,8 @@ impl Proposal {
         }
     }
 
+    /// One service as TOML, with its `needs` limited to services that will exist.
+    /// Also returns the `needs` it dropped.
     fn block(&self, f: &Found, keep: &BTreeSet<String>) -> (String, Vec<String>) {
         let c = &f.cand;
         let (needs, dropped): (Vec<String>, Vec<String>) =
