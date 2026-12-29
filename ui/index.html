@@ -1063,12 +1063,21 @@ async function setting(part) {
 }
 
 const LIMIT = /^(\d+[.,]?\d*|[.,]\d+)$/;
+/** What `text` in gigabytes is in MB: null for no limit, which 0 is too, and NaN for what cannot
+ *  be one. The field shows two decimals: what it would show as 0 is refused, not taken for 0. */
+function limitMb(text) {
+  text = text.trim();
+  if (text && !LIMIT.test(text)) return NaN;
+  const typed = +text.replace(",", "."), mb = Math.round(typed * 1024);
+  return !typed ? null : gb(mb) ? mb : NaN;
+}
+
 /** Saved once the field is left, or with Return: a limit on the way to the one meant could stop
  *  services. */
 async function saveLimit() {
   const text = S.limit;
-  if (text === null || (text.trim() && !LIMIT.test(text.trim()))) return;
-  await setting(() => ({ memory_budget_mb: Math.round(parseFloat(text.replace(",", ".")) * 1024) || null }));
+  if (text === null || Number.isNaN(limitMb(text))) return;
+  await setting(() => ({ memory_budget_mb: limitMb(text) }));
   if (S.limit === text) S.limit = null;
   draw();
 }
@@ -1497,7 +1506,7 @@ function addBar() {
 
 function settings() {
   const s = S.settings, u = S.update, m = S.status.memory, limit = S.limit === null ? (s.memory_budget_mb ? String(gb(s.memory_budget_mb)) : "") : S.limit;
-  const okLimit = !limit.trim() || LIMIT.test(limit.trim()), port = S.port ? S.port.text : String(s.api_port), okPort = !port.trim() || !badPort(port.trim());
+  const okLimit = !Number.isNaN(limitMb(limit)), port = S.port ? S.port.text : String(s.api_port), okPort = !port.trim() || !badPort(port.trim());
   const more = s.listening.filter((p) => p !== s.api_port), isOpen = s.listening.includes(s.api_port);
   const ready = u.version && !u.step, row = (name, inside) => html`<div class="set"><span class="k">${name}</span><div>${inside}</div></div>`;
   const help = (text, bad) => html`<p class="help" style="color: var(--${bad ? "bad" : "soft"})">${text}</p>`;
@@ -1508,7 +1517,7 @@ function settings() {
     : u.error ? `Version ${u.version} was not installed. ${sentence(u.error)}` : ready ? `Version ${u.version} is ready.` : u.on ? S.seen : "Built from source: it does not update itself.";
   return html`<div class="scroll" data-key="set">
     <div class="top" style="flex-wrap: nowrap; margin-bottom: 10px"><h2 class="h" style="flex: 1; margin: 0">Settings</h2>${close()}</div>
-    ${row("Memory limit", html`<div class="chips">${field("Memory limit in gigabytes", limit, (v) => { S.limit = v; draw(); }, { cls: "limit", hint: "none", mode: "decimal", done: saveLimit })}GB</div>${help(!okLimit ? "Enter a number, or leave it empty for no limit." : `Using ${size(m.used_bytes)} now. ${s.memory_budget_mb ? "Over the limit, PortKeep stops what you used least recently, but never what is set to keep running." : "With a limit, PortKeep stops what you used least recently to stay under it."}`, !okLimit)}`)}
+    ${row("Memory limit", html`<div class="chips">${field("Memory limit in gigabytes", limit, (v) => { S.limit = v; draw(); }, { cls: "limit", hint: "none", mode: "decimal", done: saveLimit })}GB</div>${help(!okLimit ? "Enter a number from 0.01 up, or leave it empty for no limit." : `Using ${size(m.used_bytes)} now. ${s.memory_budget_mb ? "Over the limit, PortKeep stops what you used least recently, but never what is set to keep running." : "With a limit, PortKeep stops what you used least recently to stay under it."}`, !okLimit)}`)}
     ${row("Last session", html`${choices(s.restore_on_launch, [["ask", "Ask"], ["always", "Start it again"], ["never", "Leave it stopped"]], "restore_on_launch")}${help({ ask: "When PortKeep opens, it offers to start what ran when you quit.", always: "When PortKeep opens, it starts what ran when you quit.", never: "When PortKeep opens, nothing is running." }[s.restore_on_launch])}`)}
     ${row("At login", html`<div class="chips">${tick(S.login, "Open PortKeep in the menu bar, without its window", async (e) => { const r = await api("POST", "/api/login", { on: e.target.checked }); if (r.error) sayBad(sentence(r.error)); else S.login = r.on; draw(); })}</div>`)}
     ${row("Appearance", choices(s.appearance, [["system", "Like the system"], ["light", "Light"], ["dark", "Dark"]], "appearance"))}
