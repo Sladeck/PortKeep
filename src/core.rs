@@ -1339,6 +1339,7 @@ impl Core {
                 let reason = e.to_string();
                 let tail = self.tail(svc, 10, None).await;
                 let (stopped, again) = self.with_rt(name, |r| {
+                    r.op_epoch += 1;
                     if r.stop_requested {
                         r.state = State::Stopped;
                     } else {
@@ -2531,6 +2532,23 @@ mod tests {
         assert!(r[0].line.contains("stopped before it was ready"), "{}", r[0].line);
         assert_eq!(c.state_of("slow"), State::Stopped);
         assert!(pids_matching(&marker).is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_was_seen_before_a_start_failed_does_not_undo_the_failure() {
+        let c = core("[services.a]\ncmd = \"sleep 1; exit 3\"\nready = { log = \"never printed\" }\n");
+        let c2 = c.clone();
+        let start = tokio::spawn(async move { c2.start("a").await.unwrap() });
+        let until = Instant::now() + Duration::from_secs(10);
+        while c.state_of("a") != State::Starting && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // A poll asks Docker while the container is up, and has the answer once it is not.
+        let look = c.with_rt("a", |r| r.look());
+        assert!(!start.await.unwrap()[0].ok);
+        let up = docker::CState { running: true, exit_code: 0, health: None };
+        c.apply_container_state(&c.config().services["a"], Ok(Some(up)), look, true);
+        assert_eq!(c.state_of("a"), State::Failed);
     }
 
     #[tokio::test]
