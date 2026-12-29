@@ -135,7 +135,9 @@ And for what runs outside PortKeep:
   folder): one entry per Compose service, proposed as a `compose` service. The
   labels give what `docker compose ls` would, and the services too, in one call. A
   container outside Compose is proposed as a `docker` service, which PortKeep
-  starts and stops but does not create.
+  starts and stops but does not create. So is one started under another project name
+  (`docker compose -p`), since from its Compose file PortKeep would start a second
+  copy, and one whose Compose file cannot be loaded.
 - Dev servers: processes listening on TCP (`lsof`) that PortKeep did not start.
   Left out: ports below 1024 or from 49152 up (where systems put temporary ports),
   Docker's port forwarders, ports a container publishes, processes whose folder is

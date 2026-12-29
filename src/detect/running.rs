@@ -23,6 +23,10 @@ pub struct Container {
     pub service: Option<String>,
     pub files: Vec<PathBuf>,
     pub dir: Option<PathBuf>,
+    pub id: String,
+    /// Why PortKeep cannot run it by its compose file, if so: by that it would be shown as
+    /// stopped, and a start would make a second one.
+    pub apart: Option<String>,
 }
 
 /// A process listening on TCP ports, from `lsof` and `ps`.
@@ -129,7 +133,10 @@ pub async fn look() -> Seen {
     let (docker, listeners) = tokio::join!(crate::docker::running_containers(), listeners());
     let mut seen = Seen::default();
     match docker {
-        Ok(text) => seen.containers = parse_docker_ps(&text),
+        Ok(text) => {
+            seen.containers = parse_docker_ps(&text);
+            check_compose_files(&mut seen.containers).await;
+        }
         Err(e) => seen.notes.push(format!("containers: {e}")),
     }
     match listeners {
@@ -137,6 +144,34 @@ pub async fn look() -> Seen {
         None => seen.notes.push("listening dev servers: needs lsof, which is not available here".into()),
     }
     seen
+}
+
+/// Ask Compose which containers each file leads to.
+async fn check_compose_files(containers: &mut [Container]) {
+    let files: HashSet<PathBuf> = containers.iter().filter_map(|c| c.files.first().cloned()).collect();
+    let mut asked = tokio::task::JoinSet::new();
+    for file in files {
+        asked.spawn(async move { (crate::docker::compose_leads_to(&file).await, file) });
+    }
+    while let Some(Ok((ids, file))) = asked.join_next().await {
+        for c in containers.iter_mut().filter(|c| c.files.first() == Some(&file)) {
+            c.apart = why_apart(c, &ids);
+        }
+    }
+}
+
+/// See [`Container::apart`]. `ids`: the containers its file leads to, or why Compose cannot say.
+fn why_apart(c: &Container, ids: &Result<Vec<String>, String>) -> Option<String> {
+    match ids {
+        Ok(ids) if ids.iter().any(|id| c.id.starts_with(id)) => None,
+        Ok(_) => Some(format!(
+            "it is in the Compose project {}, a name that its Compose file does not give: from that file, PortKeep would start a second copy",
+            c.project.as_deref().unwrap_or_default()
+        )),
+        // Not why: Compose may word that otherwise the next time, and what is offered would
+        // look changed.
+        Err(_) => Some("Compose cannot load its Compose file as it is, so PortKeep cannot run it by that".into()),
+    }
 }
 
 async fn listeners() -> Option<Vec<Listener>> {
@@ -285,13 +320,16 @@ pub(crate) fn parse_docker_ps(text: &str) -> Vec<Container> {
             let f: Vec<&str> = l.split('\t').collect();
             let get = |i: usize| f.get(i).map(|s| s.trim()).filter(|s| !s.is_empty());
             Some(Container {
-                name: get(0)?.to_string(),
+                // Links to it are listed too, as `other/alias`.
+                name: get(0)?.split(',').find(|n| !n.contains('/'))?.to_string(),
                 image: get(1).unwrap_or("").to_string(),
                 ports: published(get(2).unwrap_or("")),
                 project: get(3).map(String::from),
                 service: get(4).map(String::from),
                 files: get(5).map(|s| s.split(',').map(|f| PathBuf::from(f.trim())).collect()).unwrap_or_default(),
                 dir: get(6).map(PathBuf::from),
+                id: get(7).unwrap_or("").to_string(),
+                apart: None,
             })
         })
         .collect()
@@ -467,7 +505,7 @@ fn propose_in(seen: &Seen, cfg: &Config, managed: &HashSet<u32>, listed: &mut [P
         let mut checks = Vec::new();
         let port = c.ports.first().copied();
         let thing = match (&c.project, &c.service, c.files.first()) {
-            (Some(project), Some(service), Some(file)) => {
+            (Some(project), Some(service), Some(file)) if c.apart.is_none() => {
                 // A scaled service has several containers: one entry.
                 if !compose_seen.insert((project.clone(), service.clone())) {
                     continue;
@@ -511,6 +549,7 @@ fn propose_in(seen: &Seen, cfg: &Config, managed: &HashSet<u32>, listed: &mut [P
             _ => {
                 let existing = cfg.services.values().find(|s| s.kind == Kind::Docker && s.container.as_deref() == Some(&c.name));
                 checks.push("PortKeep starts and stops this container; it does not create it".into());
+                checks.extend(c.apart.clone());
                 Thing {
                     spec: Spec { kind: Kind::Docker, container: Some(c.name.clone()), port, ..Default::default() },
                     want: slug(&c.name),
@@ -915,6 +954,8 @@ redis\tredis:7\t127.0.0.1:6379->6379/tcp\t\t\t\t\n";
             service: compose.map(|c| c.1.into()),
             files: compose.map(|c| vec![top.join(c.0).join("compose.yaml")]).unwrap_or_default(),
             dir: compose.map(|c| top.join(c.0)),
+            id: String::new(),
+            apart: None,
         };
         let node = |pid: u32, port: u16, dir: &str| Listener {
             pid,
@@ -1009,6 +1050,8 @@ redis\tredis:7\t127.0.0.1:6379->6379/tcp\t\t\t\t\n";
             service: Some("db".into()),
             files: vec![top.join("a/web/compose.yaml")],
             dir: Some(top.join("a/web")),
+            id: String::new(),
+            apart: None,
         };
         // Two servers on Vite's port, one per address: only the one in its folder is the project's.
         let seen = Seen { containers: vec![db], listeners: vec![node(40, 5173, "a/web"), node(41, 5173, "b/web")], notes: vec![] };
@@ -1029,6 +1072,53 @@ redis\tredis:7\t127.0.0.1:6379->6379/tcp\t\t\t\t\n";
         let text = std::fs::read_to_string(&main).unwrap();
         assert!(text.starts_with(&format!("{}\n# web: node, found running\n", crate::config_edit::HEADER)), "{text}");
         assert_eq!(Config::load(&main).unwrap().services["web-5173"].dir, top.join("b/web"));
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn a_container_that_its_compose_file_does_not_lead_to_is_offered_as_itself() {
+        let top = std::env::temp_dir().join(format!("pk-elsewhere-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(top.join("shop")).unwrap();
+        std::fs::write(top.join("shop/compose.yaml"), "services:\n  db:\n    image: postgres:16\n    ports: [\"5433:5432\"]\n").unwrap();
+        let top = top.canonicalize().unwrap();
+        // Also when its file's service is in the config already: that one is another container.
+        let main = top.join("config.toml");
+        std::fs::write(&main, "[services.mine]\ntype = \"compose\"\nfile = \"shop/compose.yaml\"\nservice = \"db\"\n").unwrap();
+        let db = |id: &str| Container {
+            name: "blue-db-1".into(),
+            image: "postgres:16".into(),
+            ports: vec![5433],
+            project: Some("blue".into()),
+            service: Some("db".into()),
+            files: vec![top.join("shop/compose.yaml")],
+            dir: Some(top.join("shop")),
+            id: id.into(),
+            apart: None,
+        };
+        // Compose gives the start of the ids.
+        let look = |cfg: &Config, leads_to: Result<Vec<String>, String>| {
+            let mut c = db("abc123def456789");
+            c.apart = why_apart(&c, &leads_to);
+            let mut listed = crate::detect::discover::listed(cfg, Some(&[top.join("shop")])).projects;
+            let seen = Seen { containers: vec![c], ..Default::default() };
+            let r = propose_in(&seen, cfg, &HashSet::new(), &mut listed, &[]);
+            (r.items, listed.iter().flat_map(|p| &p.services).any(|f| f.running))
+        };
+        let (other, unset) = (|| Ok(vec!["999123def456".to_string()]), || Err("required variable PASSWORD is missing a value".to_string()));
+        let (empty, mine) = (Config::empty(&main), Config::load(&main).unwrap());
+        for (cfg, leads_to, why) in [(&empty, other(), "the Compose project blue"), (&mine, other(), "the Compose project blue"), (&empty, unset(), "Compose cannot load its Compose file")] {
+            let (items, marked) = look(cfg, leads_to);
+            assert!(!marked, "the service in the file does not run");
+            assert_eq!((items.len(), items[0].kind, &items[0].existing), (1, Kind::Docker, &None));
+            assert!(items[0].toml.contains("container = \"blue-db-1\"") && !items[0].toml.contains("file ="), "{}", items[0].toml);
+            assert!(items[0].checks.iter().any(|c| c.contains(why)), "{:?}", items[0].checks);
+        }
+        let this = || Ok(vec!["999123def456".to_string(), "abc123def456".to_string()]);
+        assert!(look(&empty, this()).1, "one that its file leads to is that service");
+        assert_eq!(look(&mine, this()).0[0].existing.as_deref(), Some("mine"));
+        let linked = parse_docker_ps("shop-web-1/db,shop-db-1\tpostgres:16\t\tshop\tdb\t/x/compose.yaml\t/x\tabc123\n");
+        assert_eq!((linked[0].name.as_str(), linked[0].id.as_str()), ("shop-db-1", "abc123"));
         std::fs::remove_dir_all(&top).unwrap();
     }
 
@@ -1122,6 +1212,8 @@ redis\tredis:7\t127.0.0.1:6379->6379/tcp\t\t\t\t\n";
             service: Some("--remove-orphans".into()),
             files: vec![top.join("evil/compose.yaml")],
             dir: Some(top.join("evil")),
+            id: String::new(),
+            apart: None,
         });
         let seen = Seen {
             containers,

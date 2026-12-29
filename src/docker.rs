@@ -249,8 +249,8 @@ fn parse_stats(text: &str) -> Vec<(String, String, u64)> {
         .collect()
 }
 
-/// Running containers, one per line, tab-separated: name, image, published ports, then
-/// the compose project, service, config files and folder (empty outside compose).
+/// Running containers, one per line, tab-separated: names, image, published ports, then
+/// the compose project, service, config files and folder (empty outside compose), and the id.
 pub async fn running_containers() -> Result<String, String> {
     let format = [
         "{{.Names}}",
@@ -260,9 +260,19 @@ pub async fn running_containers() -> Result<String, String> {
         "{{.Label \"com.docker.compose.service\"}}",
         "{{.Label \"com.docker.compose.project.config_files\"}}",
         "{{.Label \"com.docker.compose.project.working_dir\"}}",
+        "{{.ID}}",
     ]
     .join("\t");
     Ok(exec(&s(&["ps", "--no-trunc", "--format", &format]), None, Duration::from_secs(5)).await?.stdout)
+}
+
+/// Short ids of all containers that a compose file leads to when it is all that Compose is
+/// given, as PortKeep does.
+pub async fn compose_leads_to(file: &Path) -> Result<Vec<String>, String> {
+    let (mut a, dir) = compose_base(file);
+    a.extend(s(&["ps", "-a", "--format", "{{.ID}}"]));
+    let out = exec(&a, Some(&dir), QUICK).await?;
+    Ok(out.stdout.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
 }
 
 /// Ids of the running containers of each service in a compose file (several when scaled).
