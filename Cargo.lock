@@ -2712,7 +2712,7 @@ dependencies = [
 
 [[package]]
 name = "portkeep"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -2729,7 +2729,7 @@ dependencies = [
 
 [[package]]
 name = "portkeep-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "portkeep",
  "serde_json",
