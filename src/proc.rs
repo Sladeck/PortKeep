@@ -168,8 +168,9 @@ async fn wait_gone(pgid: u32, limit: Duration) -> bool {
 /// Descendants of `root` that moved to another process group (setsid, detached
 /// spawns), so `killpg` alone would miss them. Each comes with its own group id.
 #[cfg(unix)]
-fn escaped_descendants(root: u32) -> Vec<(u32, u32)> {
-    let Ok(out) = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else {
+async fn escaped_descendants(root: u32) -> Vec<(u32, u32)> {
+    // However long it takes: without it, those processes would be left running.
+    let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).stdin(Stdio::null()).output().await else {
         return Vec::new();
     };
     let pairs: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout)
@@ -219,7 +220,7 @@ fn any_alive(list: &[(u32, u32)]) -> bool {
 
 // taskkill /T already walks the tree on Windows.
 #[cfg(not(unix))]
-fn escaped_descendants(_root: u32) -> Vec<(u32, u32)> {
+async fn escaped_descendants(_root: u32) -> Vec<(u32, u32)> {
     Vec::new()
 }
 #[cfg(not(unix))]
@@ -233,7 +234,7 @@ fn any_alive(_list: &[(u32, u32)]) -> bool {
 /// On Unix this covers the process group plus descendants that left it, as long as
 /// the group leader is still alive when the stop begins (they are found through it).
 pub async fn terminate_group(pgid: u32, grace: Duration) {
-    let escaped = escaped_descendants(pgid);
+    let escaped = escaped_descendants(pgid).await;
     let all_gone = || !group_alive(pgid) && !any_alive(&escaped);
 
     signal_group(pgid, false);
@@ -252,6 +253,18 @@ pub async fn terminate_group(pgid: u32, grace: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_work_goes_on_while_a_stop_looks_for_processes() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let gone = child.id().unwrap();
+        child.wait().await.unwrap();
+        // On this one thread, it only gets a turn when the stop waits.
+        let other = tokio::spawn(async {});
+        terminate_group(gone, Duration::ZERO).await;
+        assert!(other.is_finished());
+    }
 
     #[test]
     fn services_leave_the_app_image() {

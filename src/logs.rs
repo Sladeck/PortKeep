@@ -1,7 +1,7 @@
 //! In-memory log store per service: a capped ring of lines with ANSI codes stripped.
 
 use regex::{Regex, RegexBuilder};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::LazyLock;
 
 const MAX_LINES: usize = 5000;
@@ -14,7 +14,13 @@ const MAX_CAUSE_LEN: usize = 200;
 pub struct LogBuf {
     lines: VecDeque<(u64, String)>,
     next: u64,
+    /// What each output stream has written after its last line end (a prompt, say), and the
+    /// number that the next line had when it did.
+    open: BTreeMap<Stream, (u64, String)>,
 }
+
+/// One output of one process: its pid, and which of its outputs.
+pub type Stream = (u32, usize);
 
 impl LogBuf {
     /// Sequence number the next pushed line will get.
@@ -23,15 +29,7 @@ impl LogBuf {
     }
 
     pub fn push(&mut self, raw: &str) {
-        let mut line = strip_ansi(raw.trim_end_matches(['\r', '\n']));
-        if line.len() > MAX_LINE_LEN {
-            let mut cut = MAX_LINE_LEN;
-            while !line.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            line.truncate(cut);
-            line.push_str(" …");
-        }
+        let line = clean_line(raw);
         if self.lines.len() == MAX_LINES {
             self.lines.pop_front();
         }
@@ -39,12 +37,32 @@ impl LogBuf {
         self.next += 1;
     }
 
+    /// Set the line that `stream` has yet to end: it stands last until then. Empty: none.
+    pub fn set_open(&mut self, stream: Stream, raw: &str) {
+        let line = clean_line(raw);
+        if line.trim().is_empty() {
+            self.open.remove(&stream);
+        } else {
+            self.open.insert(stream, (self.next, line));
+        }
+    }
+
+    /// A new run begins with the number this returns. What an earlier one has yet to end no
+    /// longer stands last: it comes in when it ends.
+    pub fn begin_run(&mut self) -> u64 {
+        self.open.clear();
+        self.next
+    }
+
+    /// All lines, the last one first, with their numbers.
+    fn newest_first(&self) -> impl Iterator<Item = &(u64, String)> {
+        self.open.values().rev().chain(self.lines.iter().rev())
+    }
+
     /// Last `n` lines, optionally only those matching `grep`.
     pub fn tail(&self, n: usize, grep: Option<&Regex>) -> Vec<String> {
         let mut out: Vec<String> = self
-            .lines
-            .iter()
-            .rev()
+            .newest_first()
             .filter(|(_, l)| grep.is_none_or(|re| re.is_match(l)))
             .take(n)
             .map(|(_, l)| l.clone())
@@ -54,13 +72,14 @@ impl LogBuf {
     }
 
     pub fn any_since(&self, seq: u64, re: &Regex) -> bool {
-        self.lines.iter().rev().take_while(|(s, _)| *s >= seq).any(|(_, l)| re.is_match(l))
+        let open = self.open.values().filter(|(s, _)| *s >= seq);
+        open.chain(self.lines.iter().rev().take_while(|(s, _)| *s >= seq)).any(|(_, l)| re.is_match(l))
     }
 
     /// Why a program ended, in its own words: the error that its last output since `seq` names.
     pub fn cause(&self, seq: u64) -> Option<String> {
         let mut last: Vec<&str> =
-            self.lines.iter().rev().take(CAUSE_WITHIN).take_while(|(s, _)| *s >= seq).map(|(_, l)| l.as_str()).collect();
+            self.newest_first().take(CAUSE_WITHIN).filter(|(s, _)| *s >= seq).map(|(_, l)| l.as_str()).collect();
         last.reverse();
         // Python and Rust say it on a line of its own, after one that announces it.
         let after = |found: fn(&str) -> bool| last.iter().rposition(|l| found(l)).map(|i| &last[i + 1..]);
@@ -103,6 +122,20 @@ pub fn grep_regex(pattern: &str) -> Regex {
         .case_insensitive(true)
         .build()
         .unwrap_or_else(|_| RegexBuilder::new(&regex::escape(pattern)).case_insensitive(true).build().unwrap())
+}
+
+/// A line as it is kept: without escape sequences, and not too long.
+fn clean_line(raw: &str) -> String {
+    let mut line = strip_ansi(raw.trim_end_matches(['\r', '\n']));
+    if line.len() > MAX_LINE_LEN {
+        let mut cut = MAX_LINE_LEN;
+        while !line.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        line.truncate(cut);
+        line.push_str(" …");
+    }
+    line
 }
 
 /// Remove ANSI escape sequences (colors, cursor moves) and other control characters except tab.
@@ -165,6 +198,29 @@ pub fn tail_text(text: &str, n: usize, grep: Option<&Regex>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_has_not_ended_stands_last() {
+        let (mut b, out, err) = (LogBuf::default(), (1, 0), (1, 1));
+        b.push("one");
+        b.set_open(out, "\x1b[1mName?\x1b[0m ");
+        b.set_open(err, "10%");
+        b.set_open(err, "20%");
+        assert_eq!(b.tail(9, None), ["one", "Name? ", "20%"]);
+        assert_eq!(b.tail(1, Some(&grep_regex("name"))), ["Name? "]);
+        assert!(b.any_since(1, &grep_regex("name")) && !b.any_since(2, &grep_regex("name")));
+        // Another output goes on while it stands.
+        b.push("two");
+        assert_eq!(b.tail(2, None), ["Name? ", "20%"]);
+        b.push("Name? x");
+        b.set_open(out, "");
+        b.set_open(err, " ");
+        assert_eq!(b.tail(9, None), ["one", "two", "Name? x"]);
+        b.set_open(err, "Error: no disk");
+        assert_eq!(b.cause(0).as_deref(), Some("no disk"));
+        let run = b.begin_run();
+        assert_eq!((b.tail(1, None), b.cause(run)), (vec!["Name? x".to_string()], None), "that was the run before");
+    }
 
     #[test]
     fn strips_colors_and_osc() {

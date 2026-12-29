@@ -1203,6 +1203,13 @@ impl Core {
             }
             self.starts.lock().unwrap().remove(old);
             self.session.rename(old, new);
+            let mut budget = self.budget.lock().unwrap();
+            // One of the new name may have been removed since.
+            budget.failed.remove(new);
+            if budget.failed.remove(old) {
+                budget.failed.insert(new.into());
+            }
+            drop(budget);
             if let Err(e) = self.listing.rename_service(old, new) {
                 say!("warning: cannot save the star or place of {new}: {e}");
             }
@@ -1310,7 +1317,7 @@ impl Core {
             r.ran = Some(svc.clone());
             r.freed = None;
             r.closed_since = None;
-            r.logs_from = r.logs.next_seq();
+            r.logs_from = r.logs.begin_run();
             r.died = false;
             false
         });
@@ -1387,8 +1394,8 @@ impl Core {
             r.logs.push(&format!("── start (pid {pid}) ──"));
             (r.generation, r.logs.next_seq(), r.name.clone())
         });
-        for out in outputs {
-            self.pipe_logs(named.clone(), out);
+        for (i, out) in outputs.into_iter().enumerate() {
+            self.pipe_logs(named.clone(), (pid, i), out);
         }
         let core = self.clone();
         tokio::spawn(async move {
@@ -1461,7 +1468,7 @@ impl Core {
         unexpected == Some(true) && proc::group_alive(pid)
     }
 
-    fn pipe_logs(self: &Arc<Self>, name: Arc<Mutex<String>>, mut reader: Box<dyn AsyncRead + Unpin + Send>) {
+    fn pipe_logs(self: &Arc<Self>, name: Arc<Mutex<String>>, stream: logs::Stream, mut reader: Box<dyn AsyncRead + Unpin + Send>) {
         let core = self.clone();
         tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
@@ -1493,12 +1500,20 @@ impl Core {
                         }
                     }
                 }
-                if !lines.is_empty() {
-                    core.with_named(&name, |r| lines.iter().for_each(|l| r.logs.push(l)));
+                if !lines.is_empty() || !pending.is_empty() {
+                    // The last character may be cut in half: the rest of it comes next.
+                    let open = String::from_utf8_lossy(&pending);
+                    core.with_named(&name, |r| {
+                        lines.iter().for_each(|l| r.logs.push(l));
+                        r.logs.set_open(stream, open.trim_end_matches('\u{fffd}'));
+                    });
                 }
             }
             if !pending.is_empty() {
-                core.with_named(&name, |r| r.logs.push(&String::from_utf8_lossy(&pending)));
+                core.with_named(&name, |r| {
+                    r.logs.set_open(stream, "");
+                    r.logs.push(&String::from_utf8_lossy(&pending));
+                });
             }
         });
     }
@@ -1809,8 +1824,9 @@ impl Core {
     fn failed_stops(&self) -> BTreeSet<String> {
         // Never hold the budget lock while taking the runtime lock: snapshot nests them the other way.
         let failed = self.budget.lock().unwrap().failed.clone();
-        let still: BTreeSet<String> = failed.into_iter().filter(|n| self.state_of(n) == State::Running).collect();
-        self.budget.lock().unwrap().failed.retain(|n| still.contains(n));
+        let (still, over): (BTreeSet<String>, BTreeSet<String>) = failed.into_iter().partition(|n| self.state_of(n) == State::Running);
+        // Only those: a name may have come in meanwhile.
+        self.budget.lock().unwrap().failed.retain(|n| !over.contains(n));
         still
     }
 
@@ -2786,6 +2802,15 @@ mod tests {
         assert_eq!((holder(Caller::User).name.as_str(), holder(Caller::Agent).name.as_str()), ("vault", ""));
     }
 
+    #[tokio::test]
+    async fn a_line_that_has_not_ended_is_in_the_log_already() {
+        let c = core("[services.a]\ncmd = \"echo hello; printf 'Continue? '; sleep 1; echo yes; exec sleep 300\"\nready = { log = \"Continue\" }\n");
+        assert!(c.start("a").await.unwrap()[0].ok, "a prompt can say that it is ready");
+        let logs = || c.with_rt("a", |r| r.logs.tail(2, None));
+        assert_eq!(logs(), ["hello", "Continue? "]);
+        until("the rest of the line", 5, || logs() == ["hello", "Continue? yes"]).await;
+    }
+
     /// A core of a config file in a folder of its own, with a saved session.
     fn core_of_file(test: &str, toml: &str) -> (Reaper, std::path::PathBuf) {
         let session = session_path(test);
@@ -2806,6 +2831,7 @@ mod tests {
         c.start("api").await.unwrap();
         c.set_favourite("api", true).unwrap();
         c.list_under("api", "h").unwrap();
+        c.budget.lock().unwrap().failed.insert("api".into());
         let pid = c.with_rt("api", |r| r.pid).unwrap();
         let rename = async |old: &str, new: &str| {
             let (main, o, n) = (path.clone(), old.to_string(), new.to_string());
@@ -2816,6 +2842,7 @@ mod tests {
         let of = |n: &str| snap.services.iter().find(|s| s.name == n).unwrap();
         assert_eq!((of("shop-api").state, of("shop-api").pid, of("shop-api").changed), (State::Running, Some(pid), false));
         assert_eq!(of("web").needs, ["shop-api"]);
+        assert_eq!(c.failed_stops(), BTreeSet::from(["shop-api".to_string()]), "not tried again under the new name");
         assert_eq!((snap.favourites, snap.listed.get("shop-api").map(String::as_str)), (vec!["shop-api".to_string()], Some("h")));
         assert_eq!(wanted(c.session.file_path().unwrap()), ["shop-api"]);
         assert_eq!(saved(c.session.file_path().unwrap()).processes["shop-api"].pid, pid);
