@@ -173,6 +173,16 @@ impl CState {
             health: (!health.is_empty()).then(|| health.to_string()),
         }
     }
+
+    /// Higher is better: down, unhealthy, still starting, up.
+    fn fitness(&self) -> u8 {
+        match self.health.as_deref() {
+            _ if !self.running => 0,
+            Some("unhealthy") => 1,
+            Some("starting") => 2,
+            _ => 3,
+        }
+    }
 }
 
 /// State of a single container; `Ok(None)` when it does not exist.
@@ -196,16 +206,27 @@ fn parse_state(line: &str) -> Option<CState> {
 /// States of all services in a compose file, keyed by compose service name.
 pub async fn compose_ps(file: &Path) -> Result<HashMap<String, CState>, String> {
     let (mut a, dir) = compose_base(file);
-    a.extend(s(&["ps", "-a", "--format", "{{.Service}}|{{.State}}|{{.ExitCode}}|{{.Health}}"]));
-    let out = exec(&a, Some(&dir), QUICK).await?;
-    let mut map = HashMap::new();
-    for line in out.stdout.lines() {
-        let mut parts = line.trim().splitn(4, '|');
-        if let (Some(svc), Some(state), Some(code)) = (parts.next(), parts.next(), parts.next()) {
-            map.insert(svc.to_string(), CState::parse(state == "running", code, parts.next().unwrap_or("")));
+    let format = "{{.Service}}|{{.State}}|{{.ExitCode}}|{{.Health}}|{{.Label \"com.docker.compose.oneoff\"}}";
+    a.extend(s(&["ps", "-a", "--format", format]));
+    Ok(parse_compose_ps(&exec(&a, Some(&dir), QUICK).await?.stdout))
+}
+
+/// `SERVICE|STATE|EXIT CODE|HEALTH|ONE-OFF`, one line per container. `ps -a` also lists what
+/// `docker compose run` left behind, under the name of the service: those say nothing about
+/// the service itself. Of several containers (a scaled service), the fittest speaks for it.
+fn parse_compose_ps(text: &str) -> HashMap<String, CState> {
+    let mut map: HashMap<String, CState> = HashMap::new();
+    for line in text.lines() {
+        let mut p = line.trim().splitn(5, '|');
+        let (Some(svc), Some(state), Some(code)) = (p.next(), p.next(), p.next()) else { continue };
+        let (health, oneoff) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
+        let st = CState::parse(state == "running", code, health);
+        if oneoff.eq_ignore_ascii_case("true") || map.get(svc).is_some_and(|c| c.fitness() >= st.fitness()) {
+            continue;
         }
+        map.insert(svc.to_string(), st);
     }
-    Ok(map)
+    map
 }
 
 /// Memory use of every running container: `(full id, name, bytes)`. Takes about two
@@ -309,5 +330,25 @@ mod tests {
         assert!(st.running && st.health.is_none());
         let st = parse_state("false|137|unhealthy").unwrap();
         assert!(!st.running && st.exit_code == 137 && st.health.as_deref() == Some("unhealthy"));
+    }
+
+    #[test]
+    fn compose_run_leftovers_do_not_speak_for_the_service() {
+        let map = parse_compose_ps("web|running|0|healthy|False\nweb|exited|3||True\nshell|exited|1||True\n");
+        assert!(map["web"].running && map["web"].health.as_deref() == Some("healthy"));
+        assert!(!map.contains_key("shell"));
+    }
+
+    #[test]
+    fn the_fittest_container_of_a_scaled_service_speaks_for_it_in_any_order() {
+        let worst_first = ["web|exited|1||False", "web|running|0|unhealthy|False", "web|running|0|starting|False", "web|running|0|healthy|False"];
+        for pair in worst_first.windows(2) {
+            let (a, b) = (parse_compose_ps(&pair.join("\n")), parse_compose_ps(&format!("{}\n{}", pair[1], pair[0])));
+            let best = pair[1].split('|').nth(3);
+            assert!(a["web"].running && a["web"].health.as_deref() == best, "{pair:?}");
+            assert!(b["web"].running && b["web"].health.as_deref() == best, "{pair:?}");
+        }
+        let map = parse_compose_ps("web|exited|137||False\n\ngarbage\n");
+        assert!(map.len() == 1 && !map["web"].running && map["web"].exit_code == 137);
     }
 }
