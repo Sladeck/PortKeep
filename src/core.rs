@@ -373,6 +373,10 @@ pub struct Core {
     listing: Listing,
     /// Who holds a port that a service wants, and when that was looked up.
     holders: Mutex<HashMap<u16, (Holder, Instant)>>,
+    /// Held to read while a process group is being ended, and to write by a shutdown, which so
+    /// waits for all of them. Its own sweep goes by pid, and a group whose leader has ended
+    /// has none here any more.
+    ending: tokio::sync::RwLock<()>,
     /// Held while Docker is asked for the state of the containers, by one poll at a time.
     asking_docker: Arc<tokio::sync::Mutex<()>>,
 }
@@ -488,6 +492,7 @@ impl Core {
             // Beside the session file; a core that saves no session saves no stars either.
             listing: Listing::beside(session.file_path()),
             holders: Mutex::default(),
+            ending: tokio::sync::RwLock::default(),
             asking_docker: Arc::default(),
             cfg: RwLock::new((Arc::new(cfg), 0)),
             rt: Mutex::default(),
@@ -763,7 +768,7 @@ impl Core {
         let core = self.clone();
         let name = name.to_string();
         tokio::spawn(async move {
-            proc::terminate_group(pid, grace).await;
+            core.end_group(pid, grace).await;
             let gone = !proc::group_alive(pid);
             core.with_rt(&name, |r| {
                 if r.pid == Some(pid) && r.state == State::Stopping {
@@ -1237,8 +1242,15 @@ impl Core {
             set.spawn(proc::terminate_group(pid, grace));
         }
         while set.join_next().await.is_some() {}
+        drop(self.ending.write().await);
         self.session.update(|d| d.processes.retain(|_, p| proc::group_alive(p.pid)));
         self.session.release();
+    }
+
+    /// Stop a process group, so that a shutdown meanwhile waits for it.
+    async fn end_group(&self, pid: u32, grace: Duration) {
+        let _ending = self.ending.read().await;
+        proc::terminate_group(pid, grace).await;
     }
 
     // ---- start -------------------------------------------------------------
@@ -1257,8 +1269,10 @@ impl Core {
 
     /// One try, under the start lock. `None`: a restart has cut it short, and wants it to run.
     async fn start_locked(self: &Arc<Self>, name: &str) -> Option<OpResult> {
-        if self.shutting_down.load(Ordering::SeqCst) {
-            return Some(OpResult::failed(name, "PortKeep is shutting down", vec![]));
+        let quitting = || self.shutting_down.load(Ordering::SeqCst);
+        let refused = || Some(OpResult::failed(name, "PortKeep is shutting down", vec![]));
+        if quitting() {
+            return refused();
         }
         // Read the definition under the lock, so a reload that happened meanwhile counts.
         let cfg = self.config();
@@ -1266,10 +1280,14 @@ impl Core {
             return Some(OpResult::failed(name, "not in config", vec![]));
         };
 
-        // Let a stop in progress finish before starting again.
+        // Let a stop in progress finish before starting again. A shutdown does not wait as
+        // long for this start as that stop may take: what it launched then would be left.
         let wait_until = Instant::now() + svc.stop_timeout + Duration::from_secs(5);
-        while self.with_rt(name, |r| r.state == State::Stopping || r.stops > 0) && Instant::now() < wait_until {
+        while self.with_rt(name, |r| r.state == State::Stopping || r.stops > 0) && Instant::now() < wait_until && !quitting() {
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if quitting() {
+            return refused();
         }
         if svc.kind != Kind::Process {
             let (live, look) = self.with_rt(name, |r| (r.live(svc).clone(), r.look()));
@@ -1378,7 +1396,7 @@ impl Core {
             let _ = tx.send(true);
             // The leader died on its own: clean up anything it left in its group.
             if leftover {
-                proc::terminate_group(pid, Duration::from_secs(5)).await;
+                core.end_group(pid, Duration::from_secs(5)).await;
             }
             if !proc::group_alive(pid) {
                 core.session.gone(pid);
@@ -1408,7 +1426,7 @@ impl Core {
                             r.state = State::Stopping;
                         }
                     });
-                    proc::terminate_group(pid, svc.stop_timeout).await;
+                    self.end_group(pid, svc.stop_timeout).await;
                 }
                 Err(e)
             }
@@ -1669,7 +1687,7 @@ impl Core {
             }
         });
         let Some((pid, exited)) = target else { return Ok(false) };
-        proc::terminate_group(pid, svc.stop_timeout).await;
+        self.end_group(pid, svc.stop_timeout).await;
         if let Some(mut rx) = exited {
             let _ = tokio::time::timeout(Duration::from_secs(3), rx.wait_for(|v| *v)).await;
         }
@@ -2550,6 +2568,43 @@ mod tests {
         assert!(pids_matching(&marker).is_empty());
         let r = c.start("a").await.unwrap();
         assert!(r[0].line.contains("shutting down"), "{}", r[0].line);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_what_a_stop_under_way_has_yet_to_end() {
+        // The leader ends when asked, its child does not: only the stop knows of it then.
+        let marker = format!("pk-stubborn-{}", std::process::id());
+        let c = core(&format!(
+            "[services.a]\ncmd = \"sh -c 'trap \\\"\\\" TERM; while :; do sleep 0.2; done; echo {marker}' & exec sleep 308\"\nstop_timeout = 2\n"
+        ));
+        assert!(c.start("a").await.unwrap()[0].ok);
+        let c2 = c.clone();
+        let stop = tokio::spawn(async move { c2.stop("a").await.unwrap() });
+        let until = Instant::now() + Duration::from_secs(10);
+        while c.with_rt("a", |r| r.pid.is_some()) && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!pids_matching(&marker).is_empty(), "the child outlives its leader");
+        c.shutdown().await;
+        assert!(pids_matching(&marker).is_empty());
+        assert!(stop.await.unwrap()[0].ok);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_waits_for_a_stop_gives_up_when_portkeep_quits() {
+        let c = core("[services.a]\ncmd = \"exec sleep 307\"\nstop_timeout = 60\n");
+        c.with_rt("a", |r| r.stops = 1); // a stop under way, that takes its time
+        let c2 = c.clone();
+        let start = tokio::spawn(async move { c2.start("a").await.unwrap() });
+        let until = Instant::now() + Duration::from_secs(10);
+        while c.start_lock("a").try_lock().is_ok() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), c.shutdown()).await.expect("the start does not hold it up");
+        c.with_rt("a", |r| r.stops = 0);
+        let r = start.await.unwrap();
+        assert!(r[0].line.contains("shutting down"), "{}", r[0].line);
+        assert_eq!(c.with_rt("a", |r| (r.pid, r.generation)), (None, 0), "nothing was launched");
     }
 
     #[tokio::test]
