@@ -136,6 +136,8 @@ impl Service {
 
 /// 1 PiB: far above any machine, and small enough that bytes never overflow.
 const MAX_BUDGET_MB: u64 = 1 << 30;
+/// A year: longer than anyone waits, and small enough that a deadline never overflows.
+const MAX_STOP_TIMEOUT: u64 = 365 * 24 * 60 * 60;
 
 /// Where Discover looks for projects unless `[settings] discover_roots` says otherwise.
 pub const DEFAULT_DISCOVER_ROOTS: &[&str] = &["~/code", "~/dev", "~/Projects", "~/src", "~/Documents", "~/Developer"];
@@ -324,6 +326,9 @@ impl Config {
                         bail!("{}: type = \"compose\" takes `file` and `service`, not `cmd` or `container`", ctx());
                     }
                 }
+            }
+            if svc.stop_timeout.as_secs() > MAX_STOP_TIMEOUT {
+                bail!("{}: `stop_timeout` must be at most {MAX_STOP_TIMEOUT} seconds", ctx());
             }
             for n in &svc.needs {
                 if n == name {
@@ -611,6 +616,17 @@ mod tests {
         assert!(parse("[services.a]\ncmd = \"x\"\nneeds = [\"zzz\"]\n").is_err());
         assert!(parse("[services.a]\ncmd = \"x\"\n[groups]\ng = [\"zzz\"]\n").is_err());
         assert!(parse("[services.a]\ncmd = \"x\"\n[groups]\na = [\"a\"]\n").is_err());
+    }
+
+    #[test]
+    fn rejects_a_stop_timeout_that_would_overflow_a_deadline() {
+        let with = |secs: u64| parse(&format!("[services.a]\ncmd = \"x\"\nstop_timeout = {secs}\n"));
+        assert_eq!(with(0).unwrap().services["a"].stop_timeout, Duration::ZERO);
+        assert!(with(MAX_STOP_TIMEOUT).is_ok());
+        for secs in [MAX_STOP_TIMEOUT + 1, i64::MAX as u64] {
+            let e = with(secs).unwrap_err().to_string();
+            assert!(e.contains("service 'a'") && e.contains("`stop_timeout` must be at most"), "{e}");
+        }
     }
 
     #[test]
